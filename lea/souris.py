@@ -151,8 +151,24 @@ class Relais:
             av = bdev.DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL, bdev.DEVICE_DEFAULT_CONNECT_SCAN_WINDOW
             bdev.DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL, bdev.DEVICE_DEFAULT_CONNECT_SCAN_WINDOW = ATTENTE_INTERVALLE, ATTENTE_FENETRE
             try:
-                c = await asyncio.wait_for(self.dev.connect(self.adresse, own_address_type=hci.OwnAddressType.PUBLIC,
-                                                            connection_parameters_preferences=PARAMS, timeout=4), 10)
+                prio = getattr(self.verrou, "prioritaire", None)
+                if prio is not None and prio.is_set(): raise TimeoutError("place aux Buds")
+                co = asyncio.ensure_future(asyncio.wait_for(self.dev.connect(self.adresse, own_address_type=hci.OwnAddressType.PUBLIC,
+                                                            connection_parameters_preferences=PARAMS, timeout=4), 10))
+                if prio is not None:                         # des Buds arrivent : on leur cede la radio tout de suite
+                    w = asyncio.ensure_future(prio.wait())
+                    await asyncio.wait({co, w}, return_when=asyncio.FIRST_COMPLETED); w.cancel()
+                    if not co.done():
+                        for _ in range(20):                  # la creation doit etre partie pour etre annulable
+                            if self.dev.is_le_connecting: break
+                            await asyncio.sleep(0.05)
+                        try: await self.dev.cancel_connection()
+                        except Exception: pass
+                        try: await asyncio.wait_for(asyncio.shield(co), 3)
+                        except BaseException: pass
+                        if not co.done(): co.cancel()
+                        raise TimeoutError("place aux Buds")
+                c = await co
             except Exception as x:                           # pas reveillee : on recommence (le verrou laisse passer les Buds)
                 self.echecs = getattr(self, "echecs", 0) + 1
                 if self.echecs % 50 == 1: log.info("%s attendue (%s %s, essai %d)", self.nom, type(x).__name__, x, self.echecs)

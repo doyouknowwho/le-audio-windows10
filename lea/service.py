@@ -141,17 +141,22 @@ async def principal(duree=None):
         dev.keystore = JsonKeyStore("LEA", os.path.join(DONNEES, "cles.json"))
         dev.pairing_config_factory = lambda c: PairingConfig(sc=True, mitm=False, bonding=True, delegate=PairingDelegate(local_initiator_key_distribution=PairingDelegate.KeyDistribution.DISTRIBUTE_ENCRYPTION_KEY),
                                                           identity_address_type=PairingConfig.AddressType.RANDOM)   # pas l'adresse de Windows
+        from lea.commandes import Telecommande, Service as ServiceMedia
+        tele = Telecommande(); dev.add_service(ServiceMedia(tele))          # gestes de la tige -> touches multimedia
         await dev.power_on()
         log.info("pile LE Audio prete")
 
         srv = None
         def presence(oui):
-            if oui and b"1-2" not in srv.actifs: srv.brancher(b"1-2")
-            if not oui: asyncio.get_running_loop().call_later(3, lambda: pont.ecs or srv.debrancher(b"1-2"))    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
+            if oui:
+                for b in (b"1-2", tele.busid):
+                    if b not in srv.actifs: srv.brancher(b)
+            if not oui: asyncio.get_running_loop().call_later(3, lambda: pont.ecs or [srv.debrancher(b) for b in (b"1-2", tele.busid)])    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
         pont = Pont(dev, mux, os.path.join(ICI, "lc3", "lc3.dll"), presence)
+        pont.verrou_creation.prioritaire, pont.verrou_creation.attente = asyncio.Event(), 0   # les Buds passent avant la souris
         puce = PuceUSBIP(mux)
         casque = CasqueUSBIP("Buds3 Pro", pont.son_recu, pont.lire_micro, pont.etat_windows)
-        srv = Serveur([puce, casque]); await srv.demarrer()
+        srv = Serveur([puce, casque, tele]); await srv.demarrer()
         srv.brancher(b"1-1")
         log.info("Bluetooth rendu a Windows")
 

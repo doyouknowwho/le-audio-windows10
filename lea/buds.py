@@ -17,7 +17,7 @@ OCTETS_MAX = 155                              # LC3 48_6 : la meilleure qualite 
 # Debits essayes (octets par trame de 10 ms, contexte conversation : son + micro sans coupure).
 # Si la radio sature (Wi-Fi charge sur la meme antenne, souris...), on descend d'un cran ;
 # apres 30 min sans souci, on retente le cran au-dessus.
-REGLAGES = [(155, 0x0008), (155, 0x0002), (120, 0x0008), (120, 0x0002), (100, 0x0002)]   # jeu d'abord : pas de traitement d'appel sur la musique
+REGLAGES = [(155, 0x0004), (155, 0x0008), (155, 0x0002), (120, 0x0008), (120, 0x0002), (100, 0x0002)]   # media d'abord (musique), puis jeu ; conversation en dernier : traitement d'appel, son terne
 NOMS_CONTEXTE = {0x0002: "conversation", 0x0008: "jeu", 0x0004: "media"}
 REGLAGE = [0]
 T_BAISSE = [0.0]
@@ -28,6 +28,10 @@ def baisser_reglage():
 
 from bumble.device import ConnectionParametersPreferences as _CPP
 PARAMS_BUDS = {hci.Phy.LE_1M: _CPP(connection_interval_min=30, connection_interval_max=30, max_latency=0, supervision_timeout=4000)}   # multiple des 10 ms du son
+from bumble.device import ConnectionParametersPreferences as _CPP
+# Rythme radio rapide pour la mise en route (decouverte et lectures GATT 3 fois plus vite) ; multiple des 10 ms du son.
+# Les Buds demandent ensuite leur propre rythme, accepte tel quel.
+PARAMS_RAPIDES = {hci.Phy.LE_1M: _CPP(connection_interval_min=10, connection_interval_max=10, max_latency=0, supervision_timeout=4000)}
 ETATS = {0: "repos", 1: "codec", 2: "qos", 3: "activation", 4: "flux", 5: "desactivation", 6: "liberation"}
 SON_HZ, MIC_HZ = 48000, 32000                 # formats du casque USB virtuel
 MIC_RADIO_HZ = 16000                          # micro sur la radio : qualite voix standard, deux fois moins de place que 32 kHz
@@ -125,6 +129,13 @@ class Ecouteur:
                 log.info("%s : cle refusee (%s %s, adresse vue %s), nouvel appairage", self.nom, type(x).__name__, x,
                          getattr(c, "peer_resolvable_address", None))
                 await asyncio.wait_for(c.pair(), 30)
+        gs = getattr(c.device, "gatt_service", None)     # nos services ont change (commande media ajoutee) : les Buds relisent les notres
+        if gs is not None and gs.service_changed_characteristic is not None:
+            async def signaler():
+                try: await asyncio.wait_for(c.device.indicate_subscriber(c, gs.service_changed_characteristic,
+                                                                       value=struct.pack("<HH", 1, 0xFFFF), force=True), 3)
+                except Exception as x: log.info("%s : changement de services non signale (%s)", self.nom, type(x).__name__)
+            asyncio.ensure_future(signaler())
         peer = Peer(c)                                   # seulement les deux services audio : bien plus rapide que tout lire
         async def decouvrir():
             for sv in await peer.discover_services([gatt.GATT_PUBLISHED_AUDIO_CAPABILITIES_SERVICE, gatt.GATT_AUDIO_STREAM_CONTROL_SERVICE]):
@@ -163,6 +174,9 @@ class Pont:
         self.dev, self.mux, self.lc3dll, self.sur_presence = dev, mux, lc3dll, sur_presence
         self.ecs = []                   # ecouteurs connectes et prets
         self.en_cours = set()           # adresses en cours de connexion
+        self.libre = set()              # connexions pour lesquelles le son laisse la radio libre
+        self.rates = {}                 # dernier echec de connexion par Buds
+        self.t_cours = {}               # debut de chaque connexion en cours
         self.verrou_creation = asyncio.Lock()
         self.voulu = False              # Windows a ouvert le son ou le micro
         self.en_flux = False
@@ -221,14 +235,29 @@ class Pont:
 
     async def connecter(self, ident, adr):
         if ident in self.en_cours or any(str(e.c.peer_address) == ident for e in self.ecs): return
-        self.en_cours.add(ident)
+        rate = time.monotonic() - self.rates.get(ident, -1e9) < 60
+        self.en_cours.add(ident); self.t_cours[ident] = time.monotonic()
+        asyncio.get_running_loop().call_later(2.6, self.reveil.set)
+        if not rate:                                     # le son s'efface le temps de la connexion (radio libre : bien plus rapide) ;
+            self.libre.add(ident); self.reveil.set()     # pas si cette Buds vient d'echouer (sinon coupures a repetition)
+            for _ in range(30):
+                if not self.en_flux: break
+                await asyncio.sleep(0.05)
         try:
-            async with self.verrou_creation:            # une creation a la fois ; la preparation, elle, se fait en parallele
+            v = self.verrou_creation
+            v.attente += 1; v.prioritaire.set()          # la souris (qui guette en boucle) nous cede la place aussitot
+            try: await v.acquire()                       # une creation a la fois ; la preparation, elle, se fait en parallele
+            finally:
+                v.attente -= 1
+                if not v.attente: v.prioritaire.clear()
+            try:
                 await self.mux.avant_creation_interne()
                 try:
-                    c = await asyncio.wait_for(self.dev.connect(adr, timeout=5), 10)    # vues il y a un instant : 5 s suffisent (la souris attend son tour)
+                    c = await asyncio.wait_for(self.dev.connect(adr, timeout=5, connection_parameters_preferences=PARAMS_RAPIDES), 10)    # vues il y a un instant : 5 s suffisent
                 finally:
                     self.mux.fin_creation_interne()
+            finally:
+                v.release()
             e = Ecouteur(c)
             coupe = asyncio.get_running_loop().create_future()
             def perdu(raison, e=e):
@@ -244,9 +273,9 @@ class Pont:
             self.ecs.append(e); self.t_connexion = time.monotonic(); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
             self.sur_presence(True); self.reveil.set()
         except Exception as x:
-            log.info("connexion %s impossible : %s %s", ident, type(x).__name__, x)
+            log.info("connexion %s impossible : %s %s", ident, type(x).__name__, x); self.rates[ident] = time.monotonic()
         finally:
-            self.en_cours.discard(ident)
+            self.en_cours.discard(ident); self.libre.discard(ident); self.reveil.set()
 
     def _perdu(self, e, raison):
         if e in self.ecs: self.ecs.remove(e)
@@ -265,8 +294,8 @@ class Pont:
                     await asyncio.gather(*(self.connecter(ident, adr) for ident, adr in vus.items()))
                 except Exception as x:
                     log.warning("recherche : %s %s", type(x).__name__, x)
-                recent = time.monotonic() - getattr(self, "t_perte", 0) < 120
-                pause = 3 if recent else 10    # juste apres une perte : on cherche souvent (retour rapide), sinon toutes les 10 s
+                recent = time.monotonic() - getattr(self, "t_perte", 0) < 300
+                pause = 0.1 if recent else 3   # 5 min apres une perte : on ecoute sans arret (retour quasi immediat), sinon toutes les 3 s
                 if len(self.ecs) == 1 and time.monotonic() - getattr(self, "t_connexion", 0) < 60:
                     pause = 0.5                # une oreille vient d'arriver, l'autre suit : on la cherche aussitot (une minute au plus)
             self.perte.clear()
@@ -290,14 +319,16 @@ class Pont:
         while True:
             await self.reveil.wait(); self.reveil.clear()
             try:
-                if self.en_flux and (not self.voulu or not self.ecs or set(self.ecs) != set(self.flux_ecs)):
+                if self.en_flux and (not self.voulu or not self.ecs or set(self.ecs) != set(self.flux_ecs) or self.libre):
                     if self.voulu and self.ecs or not self.ecs:
                         await self.arreter()                     # un ecouteur a change (ou plus aucun) : on coupe, puis on relance si besoin
                     else:                                        # Windows a ferme son et micro : petit delai avant de couper
                         try: await asyncio.wait_for(self._attendre_voulu(), 4)   # petit delai avant de couper
                         except asyncio.TimeoutError: await self.arreter()
                         continue
-                if self.voulu and self.ecs and not self.en_flux:
+                arrive = any(time.monotonic() - self.t_cours.get(i, 0) < 2.5 for i in self.en_cours)
+                if self.voulu and self.ecs and not self.en_flux and not self.libre and not arrive:   # radio libre pendant une connexion ;
+                    # et si l'autre oreille arrive (moins de 2,5 s), on l'attend : un seul demarrage pour les deux
                     await self.demarrer()
             except Exception as x:
                 log.info("flux impossible : %s %s", type(x).__name__, x)
@@ -379,7 +410,7 @@ class Pont:
                        bytes([e.pref(aid, "rtn", 2)]) + struct.pack("<H", lat) + pd.to_bytes(3, "little")
             await e.cp(pdu)
             for aid, *_ in ops: await e.attendre(aid, 2)
-        meta = bytes([3, 0x02]) + struct.pack("<H", contexte)
+        meta = bytes([3, 0x02]) + struct.pack("<H", contexte) + bytes([2, 0x05, 1])   # + CCID du service commande media (gestes)
         for e in ecs:
             ops = [e.sink] + ([e.source] if e is micro else [])
             pdu = bytes([0x03, len(ops)])

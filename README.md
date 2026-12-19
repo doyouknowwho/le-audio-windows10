@@ -37,9 +37,15 @@ codec LC3) règle ça, mais Microsoft ne le propose que sur Windows 11.
 - **`lea/buds.py` diffuse le son en continu.** Le flux LE Audio est ouvert d'emblée en mode
   conversation : son 48 kHz vers chaque écouteur, micro 32 kHz, codec LC3. L'ouverture du micro ne
   coupe donc jamais le son. Le débit est le plus haut que les écouteurs acceptent : 155 octets par
-  trame de 10 ms (LC3 48_6, 124 kbit/s par oreille), en contexte « jeu » : en contexte
-  « conversation », les écouteurs appliquent leur traitement d'appel et la musique devient terne.
-  Repli automatique (conversation, puis 96 et 80 kbit/s) si le lien radio est refusé ou sature.
+  trame de 10 ms (LC3 48_6, 124 kbit/s par oreille), en contexte « média », puis « jeu » : en
+  contexte « conversation », les écouteurs appliquent leur traitement d'appel et la musique devient
+  terne. Repli automatique (conversation, puis 96 et 80 kbit/s) si le lien radio est refusé ou sature.
+- **Reconnexion rapide.** La recherche s'arrête dès que l'écouteur manquant est vu. Le flux audio
+  libère la radio pendant une connexion, et la souris cède sa tentative aux écouteurs. La mise en
+  place se fait à 10 ms d'intervalle (environ 0,9 s), puis les écouteurs renégocient le leur.
+  Mesuré : environ 1 s entre « vu » et « connecté », et 2 à 3 s de la sortie de boîte au son.
+- **`lea/commandes.py` offre un service de commande média standard (GMCS)**, relié à une
+  télécommande USB virtuelle (lecture, pause, pistes).
 - **Il est installé en tâche au démarrage** (compte SYSTEM, `installation/`). S'il plante trois fois
   en dix minutes, la puce est rendue au pilote Intel : on ne reste jamais sans Bluetooth.
 
@@ -128,6 +134,10 @@ Il rend la puce au pilote Intel.
 ## Limites
 
 - Testé seulement avec des Galaxy Buds3 Pro et une AX210.
+- Les gestes de la tige ne remontent pas au PC. Les Buds3 Pro lisent le service de commande média
+  mais n'y écrivent jamais. Leur canal privé Samsung accepte la présentation du gestionnaire, puis
+  reste muet. Un appairage classique réduit à la télécommande (AVRCP) n'apporte rien et empêche un
+  écouteur de revenir en LE Audio.
 - Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs, logiciels
   propres aux souris (Logi Options+…) à travers le relais.
 
