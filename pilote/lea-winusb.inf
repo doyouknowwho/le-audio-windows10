@@ -1,0 +1,33 @@
+; Donne la puce Bluetooth Intel AX210 au pilote USB generique de Windows (winusb.sys, deja dans Windows),
+; pour que le programme LE Audio la pilote lui-meme. Aucun fichier n'est installe : seulement ce renvoi.
+[Version]
+Signature="$Windows NT$"
+Class=USBDevice
+ClassGuid={88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider=%Fab%
+DriverVer=12/19/2026,1.0.0.0
+CatalogFile=lea-winusb.cat
+
+[Manufacturer]
+%Fab%=Appareils,NTamd64
+
+[Appareils.NTamd64]
+%Nom%=Puce,USB\VID_8087&PID_0032
+
+[Puce.NT]
+Include=winusb.inf
+Needs=WINUSB.NT
+
+[Puce.NT.Services]
+Include=winusb.inf
+Needs=WINUSB.NT.Services
+
+[Puce.NT.HW]
+AddReg=Puce.Reg
+
+[Puce.Reg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{06688FB6-F379-459A-8D71-6C24E3360746}"
+
+[Strings]
+Fab="LE Audio maison"
+Nom="Puce Bluetooth (LE Audio maison)"

@@ -1,0 +1,336 @@
+# Les Buds en LE Audio : connexion, preparation, flux son + micro, et pont avec le casque USB virtuel.
+import asyncio
+import logging, struct, time
+from bumble import gatt
+from array import array
+from bumble import hci
+from bumble.device import Peer, CigParameters, IsoPacketStream
+from bumble.profiles.pacs import PublishedAudioCapabilitiesServiceProxy
+from bumble.profiles.ascs import AudioStreamControlServiceProxy
+from bumble.profiles.bap import SupportedSamplingFrequency as SSF
+import lc3
+
+log = logging.getLogger("lea.buds")
+FREQS = [(48000, SSF.FREQ_48000, 0x08), (32000, SSF.FREQ_32000, 0x06), (24000, SSF.FREQ_24000, 0x05), (16000, SSF.FREQ_16000, 0x03)]
+OCTETS = {48000: 100, 32000: 80, 24000: 60, 16000: 40}
+ETATS = {0: "repos", 1: "codec", 2: "qos", 3: "activation", 4: "flux", 5: "desactivation", 6: "liberation"}
+SON_HZ, MIC_HZ = 48000, 32000                 # formats du casque USB virtuel
+BLOC = SON_HZ // 100 * 4                      # 10 ms de son stereo 16 bits
+CIG = 1
+
+
+def choisir(caps, plafond):
+    for hz, drapeau, code in FREQS:
+        if hz <= plafond and drapeau in caps.supported_sampling_frequencies:
+            o = min(max(OCTETS[hz], caps.min_octets_per_codec_frame), caps.max_octets_per_codec_frame)
+            return hz, code, o
+    return None
+
+
+def ltv_config(code, octets, alloc):
+    return bytes([2, 0x01, code, 2, 0x02, 0x01, 5, 0x03]) + struct.pack("<I", alloc) + bytes([3, 0x04]) + struct.pack("<H", octets)
+
+
+def reechantillonner(pcm, src, dst):
+    if src == dst: return pcm
+    a = array("h"); a.frombytes(pcm); n = len(a); m = n * dst // src
+    if not n: return b""
+    return array("h", (a[min(n - 1, i * src // dst)] for i in range(m))).tobytes()
+
+
+def annonce_le_audio(d):
+    """Vrai si l'annonce porte le service de flux audio LE (ASCS, 0x184E)."""
+    i = 0
+    while i + 1 < len(d):
+        lg = d[i]
+        if lg == 0: break
+        t, v = d[i + 1], d[i + 2:i + 1 + lg]
+        if t in (2, 3) and any(v[j] | v[j + 1] << 8 == 0x184E for j in range(0, len(v) - 1, 2)): return True
+        if t == 0x16 and len(v) >= 2 and v[0] | v[1] << 8 == 0x184E: return True
+        i += 1 + lg
+    return False
+
+
+class Ecouteur:
+    def __init__(self, c):
+        self.c, self.etats, self.attente, self.cfg = c, {}, {}, {}
+        self.sink = self.source = None            # (ase_id, hz, code, octets)
+        self.nom = str(c.peer_address)
+
+    def notif_ase(self, v):
+        v = bytes(v); aid, st = v[0], v[1]
+        self.etats[aid] = st
+        if st == 1 and len(v) >= 13:
+            self.cfg[aid] = dict(rtn=v[4], lat=struct.unpack_from("<H", v, 5)[0],
+                                 pdmin=int.from_bytes(v[7:10], "little"), pdmax=int.from_bytes(v[10:13], "little"))
+        for (a, voulu), ev in list(self.attente.items()):
+            if a == aid and voulu == st: ev.set()
+
+    async def attendre(self, aid, st, delai=5):
+        if self.etats.get(aid) == st: return True
+        ev = asyncio.Event(); self.attente[(aid, st)] = ev
+        try:
+            await asyncio.wait_for(ev.wait(), delai); return True
+        except asyncio.TimeoutError:
+            log.warning("%s : ASE %s reste %s (attendu %s)", self.nom, aid, ETATS.get(self.etats.get(aid)), ETATS.get(st)); return False
+        finally: self.attente.pop((aid, st), None)
+
+    async def cp(self, octets):
+        await self.ascs.ase_control_point.write_value(bytes(octets), with_response=True)
+
+    def pref(self, aid, k, d): return self.cfg.get(aid, {}).get(k, d)
+
+    async def preparer(self):
+        c = self.c
+        if not c.is_encrypted:
+            try: await asyncio.wait_for(c.encrypt(), 10)
+            except Exception as x:
+                log.info("%s : cle refusee (%s %s, adresse vue %s), nouvel appairage", self.nom, type(x).__name__, x,
+                         getattr(c, "peer_resolvable_address", None))
+                await asyncio.wait_for(c.pair(), 30)
+        peer = Peer(c)                                   # seulement les deux services audio : bien plus rapide que tout lire
+        async def decouvrir():
+            for sv in await peer.discover_services([gatt.GATT_PUBLISHED_AUDIO_CAPABILITIES_SERVICE, gatt.GATT_AUDIO_STREAM_CONTROL_SERVICE]):
+                await peer.discover_characteristics(service=sv)
+        await asyncio.wait_for(decouvrir(), 30)
+        pacs = peer.create_service_proxy(PublishedAudioCapabilitiesServiceProxy)
+        self.ascs = peer.create_service_proxy(AudioStreamControlServiceProxy)
+        if not pacs or not self.ascs: raise RuntimeError("pas de service LE Audio")
+        self.alloc_son = int(await pacs.sink_audio_locations.read_value()) if pacs.sink_audio_locations else 0
+        self.alloc_mic = int(await pacs.source_audio_locations.read_value()) if pacs.source_audio_locations else 0
+        sink_pac = await pacs.sink_pac.read_value() if pacs.sink_pac else []
+        source_pac = await pacs.source_pac.read_value() if pacs.source_pac else []
+        await self.ascs.ase_control_point.subscribe(lambda v: None)
+        for ch in self.ascs.sink_ase + self.ascs.source_ase:
+            await ch.subscribe(self.notif_ase); self.notif_ase(await ch.read_value())
+        if sink_pac and self.ascs.sink_ase:
+            ch = choisir(sink_pac[0].codec_specific_capabilities, SON_HZ)
+            if ch: self.sink = (bytes(await self.ascs.sink_ase[0].read_value())[0],) + ch
+        if source_pac and self.ascs.source_ase:
+            ch = choisir(source_pac[0].codec_specific_capabilities, MIC_HZ)
+            if ch: self.source = (bytes(await self.ascs.source_ase[0].read_value())[0],) + ch
+        # voie : 0 gauche, 1 droite, 2 les deux (melange)
+        self.voie = 0 if self.alloc_son & 0x01 and not self.alloc_son & 0x02 else 1 if self.alloc_son & 0x02 and not self.alloc_son & 0x01 else 2
+        log.info("%s pret : son %s, micro %s, voie %s", self.nom, self.sink, self.source, self.voie)
+
+
+class Pont:
+    """Relie le casque USB virtuel de Windows aux Buds."""
+    def __init__(self, dev, mux, lc3dll, sur_presence):
+        self.dev, self.mux, self.lc3dll, self.sur_presence = dev, mux, lc3dll, sur_presence
+        self.ecs = []                   # ecouteurs connectes et prets
+        self.en_cours = set()           # adresses en cours de connexion
+        self.verrou_creation = asyncio.Lock()
+        self.voulu = False              # Windows a ouvert le son ou le micro
+        self.en_flux = False
+        self.son, self.mic, self.mic_pret = bytearray(), bytearray(), False
+        self.reveil = asyncio.Event()
+        self.liens, self.pompe_tache, self.flux_ecs = [], None, []
+        self.perte = asyncio.Event()
+        self.stats = {"blocs_son": 0, "manques_son": 0, "trames_micro": 0, "micro_lu": 0, "micro_vide": 0, "crete_micro": 0}
+
+    # ------------------------------------------------------------ cote Windows (casque USB virtuel)
+    def son_recu(self, pcm):
+        if not self.en_flux: return
+        self.son += pcm
+        if len(self.son) > BLOC * 8: del self.son[:len(self.son) - BLOC * 3]
+
+    def lire_micro(self, k):
+        if not self.mic_pret:
+            if len(self.mic) < 1280: return bytes(k)
+            self.mic_pret = True
+        if len(self.mic) < k:
+            self.mic_pret = False; self.stats["micro_vide"] += 1; return bytes(k)
+        d = bytes(self.mic[:k]); del self.mic[:k]; self.stats["micro_lu"] += 1; return d
+
+    def etat_windows(self, son, mic):
+        log.info("Windows : son %s, micro %s", "ouvert" if son else "ferme", "ouvert" if mic else "ferme")
+        self.voulu = son or mic; self.reveil.set()
+
+    # ------------------------------------------------------------ connexion des Buds
+    async def chercher(self, duree=2.0):
+        vus = {}; n = {"annonces": 0, "le_audio": 0}; autres = set()
+        res = self.dev.address_resolver
+        def annonce(adr, adt, rssi, d):
+            n["annonces"] += 1
+            if not annonce_le_audio(d): return
+            n["le_audio"] += 1; autres.add(bytes(adr)[::-1].hex(":"))
+            a = hci.Address(bytes(adr), adt)
+            cles = res.resolving_keys if res else []
+            ident = res.resolve(a) if cles and adt == 1 else None
+            if ident is None and cles and not res.can_resolve_to(a): return        # seulement nos Buds appairees
+            if not cles and rssi < -65: return                                     # premier appairage : Buds tout pres
+            vus[str(ident or a)] = a
+        await self.mux.balayer(annonce, duree)
+        (log.info if vus else log.debug)("recherche : %s, LE Audio vus %s, a nous %s", n, sorted(autres), list(vus))   # journal leger
+        return vus
+
+    async def connecter(self, ident, adr):
+        if ident in self.en_cours or any(str(e.c.peer_address) == ident for e in self.ecs): return
+        self.en_cours.add(ident)
+        try:
+            async with self.verrou_creation:            # une creation a la fois ; la preparation, elle, se fait en parallele
+                await self.mux.avant_creation_interne()
+                try:
+                    c = await asyncio.wait_for(self.dev.connect(adr, timeout=12), 20)   # Bumble annule lui-meme proprement a 12 s
+                finally:
+                    self.mux.fin_creation_interne()
+            e = Ecouteur(c)
+            c.on("disconnection", lambda raison, e=e: self._perdu(e, raison))
+            await asyncio.wait_for(e.preparer(), 60)
+            if c.handle is None or not e.sink: raise RuntimeError("ecouteur inutilisable")
+            self.ecs.append(e); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
+            self.sur_presence(True); self.reveil.set()
+        except Exception as x:
+            log.info("connexion %s impossible : %s %s", ident, type(x).__name__, x)
+        finally:
+            self.en_cours.discard(ident)
+
+    def _perdu(self, e, raison):
+        if e in self.ecs: self.ecs.remove(e)
+        log.info("deconnecte : %s (raison %s), reste %d", e.nom, raison, len(self.ecs))
+        if not self.ecs: self.sur_presence(False)
+        self.reveil.set(); self.perte.set()
+
+    async def veiller(self):
+        """Garde les Buds connectees : courtes recherches, plus espacees quand rien n'est trouve."""
+        pause = 5
+        while True:
+            if len(self.ecs) < 2:
+                try:
+                    vus = await self.chercher(2.0)
+                    await asyncio.gather(*(self.connecter(ident, adr) for ident, adr in vus.items()))
+                except Exception as x:
+                    log.warning("recherche : %s %s", type(x).__name__, x)
+                pause = 10                     # Buds sorties du boitier : trouvees en 10 s au plus
+            self.perte.clear()
+            try: await asyncio.wait_for(self.perte.wait(), pause if len(self.ecs) < 2 else None)
+            except asyncio.TimeoutError: pass
+            else: pause = 5
+
+    # ------------------------------------------------------------ pilotage du flux
+    async def piloter(self):
+        while True:
+            await self.reveil.wait(); self.reveil.clear()
+            try:
+                if self.en_flux and (not self.voulu or not self.ecs or set(self.ecs) != set(self.flux_ecs)):
+                    if self.voulu and self.ecs:
+                        await self.arreter()                     # un ecouteur a change : on relance
+                    else:
+                        try: await asyncio.wait_for(self._attendre_voulu(), 4)   # petit delai avant de couper
+                        except asyncio.TimeoutError: await self.arreter()
+                        continue
+                if self.voulu and self.ecs and not self.en_flux:
+                    await self.demarrer()
+            except Exception as x:
+                log.exception("flux : %s", x)
+                try: await self.arreter()
+                except Exception: pass
+                await asyncio.sleep(2); self.reveil.set()
+
+    async def _attendre_voulu(self):
+        while not self.voulu: await asyncio.sleep(0.2)
+        self.reveil.set()
+
+    async def demarrer(self):
+        t0 = time.perf_counter()
+        ecs = sorted([e for e in self.ecs if e.sink], key=lambda e: e.voie)
+        micro = next((e for e in ecs if e.source), None)
+        self.flux_ecs = list(ecs)
+        try: await self.dev.send_command(hci.HCI_LE_Remove_CIG_Command(cig_id=CIG))
+        except Exception: pass
+        # 1. codec
+        for e in ecs:
+            ops = [(e.sink[0], e.sink[2], e.sink[3], e.alloc_son)] + ([(e.source[0], e.source[2], e.source[3], e.alloc_mic)] if e is micro else [])
+            pdu = bytes([0x01, len(ops)])
+            for aid, code, o, alloc in ops:
+                cfg = ltv_config(code, o, alloc); pdu += bytes([aid, 0x02, 0x02, 0x06, 0, 0, 0, 0, len(cfg)]) + cfg
+            await e.cp(pdu)
+            for aid, *_ in ops: await e.attendre(aid, 1)
+        # 2. groupe de flux
+        lat = max(10, min(e.pref(e.sink[0], "lat", 20) for e in ecs))
+        cis = [CigParameters.CisParameters(cis_id=n, max_sdu_c_to_p=e.sink[3], max_sdu_p_to_c=e.source[3] if e is micro else 0,
+                                           rtn_c_to_p=e.pref(e.sink[0], "rtn", 2), rtn_p_to_c=e.pref(e.source[0], "rtn", 2) if e is micro else 0)
+               for n, e in enumerate(ecs)]
+        poignees = await self.dev.setup_cig(CigParameters(cig_id=CIG, cis_parameters=cis, sdu_interval_c_to_p=10000, sdu_interval_p_to_c=10000,
+                                                          max_transport_latency_c_to_p=lat, max_transport_latency_p_to_c=lat))
+        # 3. QoS puis activation (contexte conversation : son et micro en meme temps, sans coupure)
+        for n, e in enumerate(ecs):
+            ops = [e.sink] + ([e.source] if e is micro else [])
+            pdu = bytes([0x02, len(ops)])
+            for aid, hz, code, o in ops:
+                pd = max(e.pref(aid, "pdmin", 40000), 40000); pd = min(pd, e.pref(aid, "pdmax", pd) or pd)
+                pdu += bytes([aid, CIG, n]) + (10000).to_bytes(3, "little") + bytes([0, 0x02]) + struct.pack("<H", o) + \
+                       bytes([e.pref(aid, "rtn", 2)]) + struct.pack("<H", lat) + pd.to_bytes(3, "little")
+            await e.cp(pdu)
+            for aid, *_ in ops: await e.attendre(aid, 2)
+        meta = bytes([3, 0x02, 0x02, 0x00])
+        for e in ecs:
+            ops = [e.sink] + ([e.source] if e is micro else [])
+            pdu = bytes([0x03, len(ops)])
+            for aid, *_ in ops: pdu += bytes([aid, len(meta)]) + meta
+            await e.cp(pdu)
+            for aid, *_ in ops: await e.attendre(aid, 3)
+        # 4. liens radio
+        self.liens = await self.dev.create_cis([(h, e.c) for h, e in zip(poignees, ecs)])
+        sorties = []
+        for lien, e in zip(self.liens, ecs):
+            await lien.setup_data_path(direction=lien.Direction.HOST_TO_CONTROLLER)
+            if e is micro:
+                await lien.setup_data_path(direction=lien.Direction.CONTROLLER_TO_HOST)
+                dec = lc3.Decoder(10000, e.source[1], libpath=self.lc3dll); vide = bytes(2 * dec.get_frame_samples())
+                hz = e.source[1]
+                def recu(pkt, dec=dec, vide=vide, hz=hz):
+                    d = pkt.iso_sdu_fragment
+                    try: pcm = dec.decode(d, bit_depth=16) if d else vide
+                    except Exception: pcm = vide
+                    self.mic += reechantillonner(pcm, hz, MIC_HZ); self.stats["trames_micro"] += 1
+                    if self.stats["trames_micro"] % 50 == 0:
+                        a = array("h"); a.frombytes(pcm); self.stats["crete_micro"] = max(self.stats["crete_micro"], max(map(abs, a)))
+                    if len(self.mic) > 12800: del self.mic[:len(self.mic) - 2560]
+                lien.sink = recu
+                await e.cp(bytes([0x04, 1, e.source[0]]))
+            sorties.append((IsoPacketStream(lien, 2), e, lc3.Encoder(10000, e.sink[1], libpath=self.lc3dll)))
+        for e in ecs:
+            await e.attendre(e.sink[0], 4)
+            if e is micro: await e.attendre(e.source[0], 4)
+        self.son.clear(); self.mic.clear(); self.mic_pret = False
+        self.en_flux = True
+        self.pompe_tache = asyncio.create_task(self.pompe(sorties)); self.t_flux = time.perf_counter()
+        self.n0 = self.stats["blocs_son"] + self.stats["manques_son"]
+        log.info("flux demarre en %.2f s : %d ecouteur(s), micro %s", time.perf_counter() - t0, len(ecs), micro.nom if micro else "aucun")
+
+    async def pompe(self, sorties):
+        while True:
+            if len(self.son) >= BLOC:
+                d = bytes(self.son[:BLOC]); del self.son[:BLOC]; self.stats["blocs_son"] += 1
+            else:
+                d = bytes(BLOC); self.stats["manques_son"] += 1
+            st = array("h"); st.frombytes(d)
+            for stream, e, enc in sorties:
+                if e.voie in (0, 1): ch = st[e.voie::2]
+                else: g, r = st[0::2], st[1::2]; ch = array("h", ((a + b) >> 1 for a, b in zip(g, r)))
+                pcm = reechantillonner(ch.tobytes(), SON_HZ, e.sink[1])
+                await stream.write(enc.encode(pcm, e.sink[3], bit_depth=16))
+
+    async def arreter(self):
+        if not self.en_flux and not self.liens: return
+        self.en_flux = False
+        if self.pompe_tache: self.pompe_tache.cancel(); self.pompe_tache = None
+        for e in self.flux_ecs:
+            if e not in self.ecs: continue
+            ops = [e.sink] + ([e.source] if e.source and e.etats.get(e.source[0]) in (3, 4) else [])
+            try:
+                await e.cp(bytes([0x05, len(ops)] + [x[0] for x in ops]))
+                if len(ops) > 1:
+                    await e.attendre(ops[1][0], 5, 2); await e.cp(bytes([0x06, 1, ops[1][0]]))
+                await e.cp(bytes([0x08, len(ops)] + [x[0] for x in ops]))
+            except Exception as x: log.info("%s : arret %s", e.nom, type(x).__name__)
+        for lien in self.liens:
+            try: await asyncio.wait_for(lien.disconnect(), 2)
+            except Exception: pass
+        self.liens = []
+        try: await self.dev.send_command(hci.HCI_LE_Remove_CIG_Command(cig_id=CIG))
+        except Exception: pass
+        n = self.stats["blocs_son"] + self.stats["manques_son"] - getattr(self, "n0", 0)
+        log.info("flux arrete (%s), cadence %.0f blocs/s", self.stats, n / max(0.1, time.perf_counter() - getattr(self, "t_flux", 0)))

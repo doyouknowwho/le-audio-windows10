@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+# donnees personnelles et journaux
+cles.json
+identite.bin
+*.txt
+*.etl
+# binaires a compiler soi-meme, micrologiciel Intel, catalogue signe localement
+firmware/
+lc3/*.dll
+lc3/*.lib
+lc3/*.exp
+pilote/*.exe
+pilote/*.cat
+pilote/*.cer
+# outils de maintenance propres a ce PC
+lancer_essai.ps1
+natif_*.py
+essai_demande.txt

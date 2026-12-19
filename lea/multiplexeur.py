@@ -1,0 +1,349 @@
+# Aiguilleur HCI : une seule puce Bluetooth, deux "hotes" qui s'en servent en meme temps.
+#  - "windows" : la pile Bluetooth de Windows, via la fausse puce USB/IP (souris, enceintes, page Bluetooth).
+#  - "interne" : notre pile Bumble, pour le LE Audio des Buds.
+# Regles :
+#  - une seule commande en vol a la fois ; la reponse (Command Complete/Status) va a celui qui l'a envoyee ;
+#  - chaque connexion appartient a un hote ; tout ce qui porte sa poignee lui revient ;
+#  - les reglages globaux (masques d'evenements) sont fusionnes ; les reglages "Windows" ne sont jamais ecrases ;
+#  - la recherche (balayage) de presence des Buds est faite ici, et cede toujours la place a Windows ;
+#  - une connexion LE lancee par nous passe avant l'attente de connexion de fond de Windows (annulee puis remise).
+import asyncio, collections, os, struct, logging, time
+
+log = logging.getLogger("lea.mux")
+
+CMD, ACL, SCO, EVT, ISO = 1, 2, 3, 4, 5
+OP_RESET = 0x0C03
+OP_EVENT_MASK, OP_EVENT_MASK_P2, OP_LE_EVENT_MASK = 0x0C01, 0x0C63, 0x2001
+# Windows (et donc nous) utilisent les commandes LE "etendues" (Bluetooth 5) : la puce refuse de melanger les deux familles.
+OP_LE_SCAN_PARAMS, OP_LE_SCAN_ENABLE = 0x2041, 0x2042
+SCAN_PARAMS, SCAN_ENABLE = (0x200B, 0x2041), (0x200C, 0x2042)
+ARRET_SCAN = bytes([CMD]) + struct.pack("<HB", 0x2042, 6) + bytes(6)
+OP_LE_CHIFFRER = 0x2019
+OP_LE_CREATE, OP_LE_CREATE_CANCEL, OP_LE_EXT_CREATE = 0x200D, 0x200E, 0x2043
+OP_DISCONNECT = 0x0406
+OP_LE_READ_BUFFER, OP_LE_READ_BUFFER_V2 = 0x2002, 0x2060
+# Reglages "Windows" que notre pile ne doit pas toucher : on lui repond "fait" sans rien envoyer.
+FAUX_POUR_INTERNE = {0x0C13, 0x0C24, 0x0C43, 0x0C47, 0x0C56, 0x0C7A, 0x0C6D, 0x0C1A, 0x080F,
+                     0x0C18, 0x0C16, 0x0C1C, 0x0C1E, 0x0C45, 0x0C52, 0x0C33}
+MASQUE_DEFAUT, MASQUE_LE_DEFAUT = 0x00001FFFFFFFFFFF, 0x1F
+# Sous-evenements LE : position de la poignee de connexion dans les parametres (None = pas de poignee)
+LE_POIGNEE = {0x01: 2, 0x0A: 2, 0x03: 2, 0x04: 2, 0x05: 1, 0x06: 1, 0x07: 1, 0x0C: 2, 0x14: 1, 0x19: 2,
+              0x1A: 1, 0x21: 2}
+# Evenements classiques portant une poignee : position dans les parametres
+EVT_POIGNEE = {0x03: 1, 0x05: 1, 0x06: 1, 0x08: 1, 0x0B: 1, 0x0C: 1, 0x0D: 1, 0x11: 0, 0x14: 1, 0x1B: 0,
+               0x1C: 1, 0x1D: 1, 0x23: 1, 0x2C: 1, 0x2D: 1, 0x2E: 1, 0x30: 1, 0x38: 0, 0x39: 0, 0x57: 0, 0x59: 1}
+ADV_REPORTS = {0x02, 0x0D, 0x0B}
+
+
+def cc(opcode, params=b"\x00", credits=1):
+    corps = bytes([credits]) + struct.pack("<H", opcode) + params
+    return bytes([EVT, 0x0E, len(corps)]) + corps
+
+
+class Hote:
+    def __init__(self, nom, livrer, part_le_acl):
+        self.nom, self.livrer, self.part_le_acl = nom, livrer, part_le_acl
+        self.masque, self.masque_p2, self.masque_le = MASQUE_DEFAUT, 0, MASQUE_LE_DEFAUT
+        self.balaye = False                     # Windows : balayage LE actif
+        self.params_balayage = None
+        self.marche_balayage = None
+    def __repr__(self): return self.nom
+
+
+class Multiplexeur:
+    def __init__(self, puce_sink):
+        self.puce = puce_sink
+        self.windows = Hote("windows", lambda p: None, 4)
+        self.interne = Hote("interne", lambda p: None, 2)
+        self.file = collections.deque()          # (hote|None, paquet, rappel)
+        self.en_vol = None                       # (hote|None, opcode, rappel, t)
+        self.proprio = {}                        # poignee -> Hote (ou "ignorer")
+        self.chiffrement = {}                    # poignee -> paquets ACL retenus jusqu'a l'evenement de chiffrement
+        self.creation_le = None                  # Hote qui attend une connexion LE
+        self.creation_windows = None             # commande de creation LE de Windows mise de cote
+        self.suspendu_windows = False            # commandes Windows retenues pendant notre connexion
+        self.retenues_windows = collections.deque()
+        self.presence = None                     # rappel(adresse, type, rssi, donnees) pendant notre balayage
+        self.balayage_interne = False            # vrai si c'est nous qui avons allume le balayage
+        self.masquer = lambda donnees: False     # filtre : annonces a cacher a Windows (les Buds)
+        self.stats = collections.Counter()
+        t = os.environ.get("LEA_TRACE")                 # journal complet des echanges, pour le diagnostic
+        self.trace = open(t, "w", encoding="ascii") if t else None
+        self.t0 = time.monotonic()
+
+    def tracer(self, sens, pkt):
+        if self.trace and not (pkt[0] == EVT and pkt[1] == 0x3E and len(pkt) > 3 and pkt[3] in ADV_REPORTS and sens == "puce>"):
+            self.trace.write(f"{time.monotonic() - self.t0:9.3f} {sens} {bytes(pkt[:40]).hex(' ')}{' ...' if len(pkt) > 40 else ''}\n")
+            self.trace.flush()
+
+    # ------------------------------------------------------------------ envoi a la puce
+    def _pousser(self):
+        if self.en_vol or not self.file: return
+        hote, pkt, rappel = self.file.popleft()
+        op = struct.unpack_from("<H", pkt, 1)[0]
+        if op == OP_LE_CHIFFRER and len(pkt) >= 6:     # les cles arrivent parfois (autre tuyau USB) avant l'evenement
+            self.chiffrement.setdefault(struct.unpack_from("<H", pkt, 4)[0] & 0x0FFF, [])
+        self.en_vol = (hote, op, rappel, time.monotonic())
+        self.puce.on_packet(pkt)
+
+    def commande_interne_mux(self, pkt, rappel=None, devant=False):
+        """Commande lancee par l'aiguilleur lui-meme ; reponse donnee au rappel, jamais a un hote."""
+        (self.file.appendleft if devant else self.file.append)((None, pkt, rappel)); self._pousser()
+
+    async def commande(self, op, params=b""):
+        fut = asyncio.get_running_loop().create_future()
+        self.commande_interne_mux(bytes([CMD]) + struct.pack("<HB", op, len(params)) + params,
+                                  lambda evt: fut.done() or fut.set_result(evt))
+        return await asyncio.wait_for(fut, 5)
+
+    # ------------------------------------------------------------------ depuis un hote
+    def depuis_hote(self, hote, pkt):
+        if self.trace and pkt[0] != ISO: self.tracer(hote.nom[:3] + ">", pkt)
+        t = pkt[0]
+        if t == CMD:
+            if hote is self.windows and self.suspendu_windows:
+                self.retenues_windows.append(pkt); return
+            self._commande_hote(hote, bytes(pkt))
+        elif t in (ACL, ISO, SCO):
+            self.stats[f"{hote.nom}>puce"] += 1
+            self.puce.on_packet(bytes(pkt))
+
+    def _commande_hote(self, hote, pkt):
+        op = struct.unpack_from("<H", pkt, 1)[0]; p = pkt[4:]
+        if op == OP_RESET:
+            return self._reset_hote(hote)
+        if hote is self.windows and op in (0xFC01, 0xFC09):      # remise a zero / micrologiciel Intel : deja fait
+            log.info("commande Intel %#06x de Windows simulee", op); return hote.livrer(cc(op))
+        if hote is self.interne and op in FAUX_POUR_INTERNE:
+            return hote.livrer(cc(op))
+        if op in (OP_EVENT_MASK, OP_EVENT_MASK_P2, OP_LE_EVENT_MASK):
+            v = int.from_bytes(p[:8], "little")
+            if op == OP_EVENT_MASK: hote.masque = v
+            elif op == OP_EVENT_MASK_P2: hote.masque_p2 = v
+            else: hote.masque_le = v
+            fus = {OP_EVENT_MASK: lambda: self.windows.masque | self.interne.masque,
+                   OP_EVENT_MASK_P2: lambda: self.windows.masque_p2 | self.interne.masque_p2,
+                   OP_LE_EVENT_MASK: lambda: self.windows.masque_le | self.interne.masque_le}[op]()
+            pkt = pkt[:4] + fus.to_bytes(8, "little")
+        if hote is self.windows and op in SCAN_PARAMS + SCAN_ENABLE:
+            if op in SCAN_PARAMS: hote.params_balayage = pkt
+            else: hote.balaye = bool(p[0]); hote.marche_balayage = pkt if p[0] else hote.marche_balayage
+            if self.balayage_interne: self._arreter_balayage_interne()   # Windows reprend toujours la main
+        if hote is self.windows and op == OP_LE_CREATE_CANCEL and self.creation_le is not self.windows:
+            # sa creation n'est pas sur la puce (mise de cote pendant la notre) : annuler ici, sans toucher a la notre
+            if self.creation_windows:
+                w = self.creation_windows; self.creation_windows = None
+                hote.livrer(cc(op))
+                pa = w[4 + (2 if struct.unpack_from("<H", w, 1)[0] == OP_LE_EXT_CREATE else 5):][:7]   # type + adresse du pair
+                ev = bytes([0x0A, 0x02, 0, 0, 0]) + pa + bytes(12 + 7)
+                return hote.livrer(bytes([EVT, 0x3E, len(ev)]) + ev)
+            return hote.livrer(cc(op, b"\x0c"))
+        if op in (OP_LE_CREATE, OP_LE_EXT_CREATE):
+            if self.creation_le is None: self.creation_le = hote   # la connexion qui suivra sera la sienne
+            if hote is self.windows: self.creation_windows = pkt
+        self.file.append((hote, pkt, None)); self._pousser()
+
+    def _reset_hote(self, hote):
+        # Faux reset : on ne touche pas la puce (l'autre hote s'en sert). On coupe seulement ses connexions.
+        for h, pr in list(self.proprio.items()):
+            if pr is hote:
+                self.proprio[h] = "ignorer"
+                self.commande_interne_mux(bytes([CMD]) + struct.pack("<HB", OP_DISCONNECT, 3) + struct.pack("<HB", h, 0x13))
+        hote.masque, hote.masque_p2, hote.masque_le = MASQUE_DEFAUT, 0, MASQUE_LE_DEFAUT
+        if hote is self.windows:
+            if hote.balaye and not self.balayage_interne:
+                self.commande_interne_mux(ARRET_SCAN)
+            hote.balaye = False
+            if self.creation_le is hote:
+                self.commande_interne_mux(bytes([CMD]) + struct.pack("<HB", OP_LE_CREATE_CANCEL, 0))
+                self.creation_le = "ignorer"
+            self.creation_windows = None
+        hote.livrer(cc(OP_RESET))
+        log.info("reset simule pour %s", hote)
+
+    # ------------------------------------------------------------------ depuis la puce
+    def depuis_puce(self, pkt):
+        if self.trace and pkt[0] != ISO: self.tracer("puce>", pkt)
+        t = pkt[0]
+        if t == EVT: return self._evenement(bytes(pkt))
+        if t in (ACL, ISO, SCO):
+            h = struct.unpack_from("<H", pkt, 1)[0] & 0x0FFF
+            if t == ACL and h in self.chiffrement:
+                self.chiffrement[h].append(pkt); return
+            pr = self.proprio.get(h)
+            if t == ISO: pr = self.interne
+            if t == SCO or pr is None: pr = self.windows
+            if isinstance(pr, Hote): self.stats[f"puce>{pr.nom}"] += 1; pr.livrer(pkt)
+
+    def _evenement(self, pkt):
+        code, p = pkt[1], pkt[3:]
+        if code == 0xFF: return self.windows.livrer(pkt)          # evenements Intel : au pilote Intel de Windows
+        if code in (0x0E, 0x0F):
+            op = struct.unpack_from("<H", p, 1 if code == 0x0E else 2)[0]
+            if op == 0: return
+            if not self.en_vol or self.en_vol[1] != op:
+                log.warning("reponse inattendue %#06x", op); return
+            hote, _, rappel, _ = self.en_vol; self.en_vol = None
+            statut = p[3] if code == 0x0E else p[0]
+            if op == OP_LE_CHIFFRER and statut != 0:
+                for h in [h for h, l in self.chiffrement.items() if not l]: self.chiffrement.pop(h)
+            pkt = self._apres_commande(hote, op, pkt, statut)
+            if rappel: rappel(pkt)
+            elif isinstance(hote, Hote) and pkt: hote.livrer(pkt)
+            self._pousser(); return
+        if code == 0x13:                                          # paquets termines : partage par poignee
+            n = p[0]; parts = {}
+            for i in range(n):
+                h, k = struct.unpack_from("<HH", p, 1 + 4 * i)
+                pr = self.proprio.get(h & 0x0FFF, self.windows)
+                if isinstance(pr, Hote): parts.setdefault(pr, []).append((h, k))
+            for pr, l in parts.items():
+                corps = bytes([len(l)]) + b"".join(struct.pack("<HH", h, k) for h, k in l)
+                pr.livrer(bytes([EVT, 0x13, len(corps)]) + corps)
+            return
+        if code == 0x3E:
+            return self._evenement_le(pkt, p[0], p)
+        if code in EVT_POIGNEE:
+            off = EVT_POIGNEE[code]; h = struct.unpack_from("<H", p, off)[0] & 0x0FFF
+            pr = self.proprio.get(h, self.windows)
+            if code == 0x03 and p[0] == 0: self.proprio[h] = self.windows
+            if code == 0x05:
+                self.proprio.pop(h, None)
+            if isinstance(pr, Hote): pr.livrer(pkt)
+            if code in (0x05, 0x08, 0x59) and h in self.chiffrement:
+                for a in self.chiffrement.pop(h):
+                    if code != 0x05: self.depuis_puce(a)
+            return
+        if code in (0x10, 0x1A):                                  # erreur materielle / debordement : a tous
+            self.windows.livrer(pkt); self.interne.livrer(pkt); return
+        self.windows.livrer(pkt)                                  # tout le reste (classique) : Windows
+
+    def _evenement_le(self, pkt, sous, p):
+        if sous in ADV_REPORTS:
+            if self.presence: self._lire_annonces(sous, p)
+            if self.windows.balaye and not self.balayage_interne and not self._a_cacher(sous, p): self.windows.livrer(pkt)
+            return
+        if sous in (0x01, 0x0A, 0x29):                            # connexion LE terminee
+            statut, h, role = p[1], struct.unpack_from("<H", p, 2)[0] & 0x0FFF, p[4]
+            pr = self.creation_le if role == 0 else self.windows
+            if role == 0: self.creation_le = None
+            if pr is self.windows and role == 0: self.creation_windows = None
+            if statut == 0 and isinstance(pr, Hote): self.proprio[h] = pr
+            if pr is self.interne: self._reprendre_windows()
+            if isinstance(pr, Hote): pr.livrer(pkt)
+            return
+        if sous == 0x19:                                          # flux CIS etabli : a nous
+            h = struct.unpack_from("<H", p, 2)[0] & 0x0FFF
+            if p[1] == 0: self.proprio[h] = self.interne
+            self.interne.livrer(pkt); return
+        off = LE_POIGNEE.get(sous)
+        if off is not None and len(p) >= off + 2:
+            h = struct.unpack_from("<H", p, off)[0] & 0x0FFF
+            pr = self.proprio.get(h, self.windows)
+            if isinstance(pr, Hote): pr.livrer(pkt)
+            return
+        self.windows.livrer(pkt)
+
+    def _apres_commande(self, hote, op, pkt, statut):
+        """Ajuste la reponse a une commande avant de la rendre ; suit les connexions en cours."""
+        if op in (OP_LE_CREATE, OP_LE_EXT_CREATE) and statut != 0 and self.creation_le is hote:
+            self.creation_le = None
+        if op == OP_LE_CREATE_CANCEL and hote is self.windows:
+            self.creation_windows = None
+        if op == OP_LE_READ_BUFFER and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0:
+            b = bytearray(pkt); b[9] = min(b[9], hote.part_le_acl) if b[9] else 0; pkt = bytes(b)
+        if op == OP_LE_READ_BUFFER_V2 and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0:
+            b = bytearray(pkt); b[9] = min(b[9], hote.part_le_acl) if b[9] else 0; pkt = bytes(b)
+        return pkt
+
+    # ------------------------------------------------------------------ priorite a notre connexion LE
+    async def avant_creation_interne(self):
+        """Libere l'initiateur LE : annule l'attente de fond de Windows et retient ses commandes."""
+        self.suspendu_windows = True
+        while (self.en_vol and self.en_vol[0] is self.windows) or any(h is self.windows for h, _, _ in self.file):
+            await asyncio.sleep(0.01)                  # laisser passer ce que Windows a deja envoye
+        if self.creation_le is self.windows:
+            self.creation_le = "ignorer"
+            await self.commande(OP_LE_CREATE_CANCEL)
+            for _ in range(100):                       # attendre l'evenement d'annulation (avale)
+                if self.creation_le != "ignorer": break
+                await asyncio.sleep(0.01)
+            self.creation_le = None
+
+    def _reprendre_windows(self):
+        if not self.suspendu_windows: return
+        self.suspendu_windows = False
+        if self.creation_windows:                      # remettre l'attente de fond de Windows
+            pkt = self.creation_windows; self.creation_le = self.windows
+            def echec(e):
+                if e[1] == 0x0F and e[2] != 0 and self.creation_le is self.windows: self.creation_le = None
+            self.commande_interne_mux(pkt, echec)
+        while self.retenues_windows:
+            self._commande_hote(self.windows, self.retenues_windows.popleft())
+
+    def fin_creation_interne(self):
+        """A appeler si notre connexion echoue (pas d'evenement de connexion)."""
+        self._reprendre_windows()
+
+    # ------------------------------------------------------------------ balayage de presence (Buds)
+    def _a_cacher(self, sous, p):
+        try: return any(self.masquer(d) for _, _, _, d in self._annonces(sous, p))
+        except Exception: return False
+
+    def _annonces(self, sous, p):
+        n, i = p[1], 2
+        for _ in range(n):
+            if sous == 0x02:
+                typ, adt, adr = p[i], p[i + 1], p[i + 2:i + 8]; lg = p[i + 8]; d = p[i + 9:i + 9 + lg]
+                rssi = struct.unpack_from("b", p, i + 9 + lg)[0]; i += 10 + lg
+                yield adr, adt, rssi, d
+            elif sous == 0x0D:
+                adt, adr = p[i + 2], p[i + 3:i + 9]; rssi = struct.unpack_from("b", p, i + 13)[0]
+                lg = p[i + 23]; d = p[i + 24:i + 24 + lg]; i += 24 + lg
+                yield adr, adt, rssi, d
+            else:
+                return
+
+    def _lire_annonces(self, sous, p):
+        try:
+            for adr, adt, rssi, d in self._annonces(sous, p): self.presence(adr, adt, rssi, d)
+        except Exception as x:
+            log.warning("annonce illisible : %s", x)
+
+    async def balayer(self, rappel, duree):
+        """Ecoute les annonces pendant `duree` s avec nos reglages (sans filtre), puis rend a Windows les siens.
+        Toute commande de recherche de Windows pendant ce temps lui rend aussitot la main."""
+        self.presence = rappel
+        self.balayage_interne = True
+        try:
+            if self.windows.balaye: await self.commande(OP_LE_SCAN_ENABLE, bytes(6))
+            if self.balayage_interne:
+                await self.commande(OP_LE_SCAN_PARAMS, bytes([0, 0, 1, 1]) + struct.pack("<HH", 0x60, 0x30))
+            if self.balayage_interne:
+                e = await self.commande(OP_LE_SCAN_ENABLE, b"\x01\x01" + bytes(4))
+                if len(e) > 6 and e[6]: log.info("recherche refusee par la puce : %#x", e[6])
+            await asyncio.sleep(duree)
+        finally:
+            self.presence = None
+            if self.balayage_interne:
+                self.balayage_interne = False
+                await self.commande(OP_LE_SCAN_ENABLE, bytes(6))
+                w = self.windows
+                if w.params_balayage: self.commande_interne_mux(w.params_balayage)
+                if w.balaye and w.marche_balayage: self.commande_interne_mux(w.marche_balayage)
+
+    def _arreter_balayage_interne(self):
+        self.balayage_interne = False
+        self.commande_interne_mux(ARRET_SCAN)
+
+
+class TransportInterne:
+    """Source/puits facon Bumble, branches sur l'aiguilleur."""
+    def __init__(self, mux):
+        self.mux, self.sink = mux, None
+        self.terminated = asyncio.get_running_loop().create_future()
+        mux.interne.livrer = self._livrer
+    def set_packet_sink(self, sink): self.sink = sink
+    def _livrer(self, pkt):
+        if self.sink: self.sink.on_packet(pkt)
+    def on_packet(self, pkt): self.mux.depuis_hote(self.mux.interne, pkt)

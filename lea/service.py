@@ -1,0 +1,144 @@
+# LE Audio maison : programme principal.
+# La puce Intel est pilotee ici (WinUSB) et partagee :
+#  - Windows y garde son Bluetooth normal par une puce USB virtuelle (souris, enceintes, page Bluetooth) ;
+#  - nos Buds y passent en LE Audio, et apparaissent dans Windows comme un casque USB « Buds3 Pro ».
+import asyncio, logging, logging.handlers, os, signal, sys, time
+ICI = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ICI); sys.path.insert(0, os.path.join(ICI, "lc3"))
+os.environ["BUMBLE_INTEL_FIRMWARE_DIR"] = os.path.join(ICI, "firmware")
+DONNEES = os.environ.get("LEA_DONNEES", ICI)      # cles, identite et journal (installe : C:\\ProgramData\\LE Audio maison)
+
+from bumble.transport import open_transport
+from bumble.host import Host
+from bumble.device import Device, DeviceConfiguration
+from bumble.keys import JsonKeyStore
+from bumble.pairing import PairingConfig, PairingDelegate
+from bumble import hci
+from lea.multiplexeur import Multiplexeur, TransportInterne
+from lea.usbip import Serveur, PuceUSBIP, CasqueUSBIP
+from lea.buds import Pont, SON_HZ, MIC_HZ
+
+JOURNAL = os.environ.get("LEA_JOURNAL", os.path.join(DONNEES, "lea.txt"))
+log = logging.getLogger("lea")
+
+
+def journal():
+    h = logging.handlers.RotatingFileHandler(JOURNAL, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s", "%d/%m %H:%M:%S"))
+    logging.basicConfig(level=logging.WARNING, handlers=[h])
+    logging.getLogger("lea").setLevel(logging.INFO)
+    if os.environ.get("LEA_TRACE"): logging.getLogger("bumble.smp").setLevel(logging.DEBUG)
+
+
+RELANCE_PS = r"""
+$n = 0
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHLEDEVICE\*' -and $_.Status -eq 'Error' } | ForEach-Object {
+  $k = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters\WudfDiagnostics\Restart"
+  Remove-Item $k -ErrorAction SilentlyContinue
+  $r = pnputil /restart-device "$($_.InstanceId)" 2>&1 | Select-Object -Last 1
+  $s = (Get-PnpDevice -InstanceId $_.InstanceId).Status
+  "$($_.FriendlyName) : $s ($r)"; $n++ }
+"relances : $n"
+"""
+
+
+async def relancer_pilotes_le(attente=20):
+    """Windows demarre les pilotes LE (souris HID...) avant que la puce virtuelle soit tout a fait prete ;
+    ceux qui ont echoue sont relances une fois tout en place."""
+    await asyncio.sleep(attente)
+    p = await asyncio.create_subprocess_exec("powershell.exe", "-NoProfile", "-Command", RELANCE_PS,
+                                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                                             creationflags=0x08000000)
+    sortie, _ = await p.communicate()
+    for l in sortie.decode("cp850", "replace").splitlines():
+        if l.strip(): log.info("pilotes LE : %s", l.strip())
+    await asyncio.sleep(5)
+    # ceux qui retombent en echec n'ont jamais lu l'appareil par cette puce : connexion en boucle jusqu'au reveil
+    p = await asyncio.create_subprocess_exec("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                             os.path.join(ICI, "lea", "reparer_le.ps1"),
+                                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                                             creationflags=0x08000000)
+    try:
+        async for l in p.stdout:
+            l = l.decode("cp850", "replace").strip()
+            if l: log.info("pilotes LE : %s", l)
+        await p.wait()
+    finally:
+        if p.returncode is None: p.kill()
+
+
+async def principal(duree=None):
+    async with await open_transport("usb:8087:0032") as (source, sink):
+        host = Host(source, sink); await host.reset()                  # micrologiciel Intel + remise a zero
+        await host.send_sync_command(hci.HCI_Reset_Command())          # efface le mode "etendu" pose par l'init de Bumble
+        adr = await host.send_sync_command(hci.HCI_Read_BD_ADDR_Command())
+        log.info("puce prete, adresse %s", getattr(adr, "bd_addr", adr))
+
+        boucle = asyncio.get_running_loop()               # usbip-win2 ferme parfois ses sondes brutalement : sans importance
+        boucle.set_exception_handler(lambda l, c: None if isinstance(c.get("exception"), ConnectionResetError) else l.default_exception_handler(c))
+        mux = Multiplexeur(sink)
+        class Recepteur:
+            def on_packet(self, pkt): mux.depuis_puce(pkt)
+        source.set_packet_sink(Recepteur())
+
+        ti = TransportInterne(mux)
+        cfg = DeviceConfiguration(name="LEA", address=hci.Address("F0:F1:F2:F3:F4:F5"), cis_enabled=True)
+        f_irk = os.path.join(DONNEES, "identite.bin")          # cle d'identite propre a ce PC, gardee pour que les Buds nous reconnaissent
+        if not os.path.exists(f_irk):
+            with open(f_irk, "wb") as f: f.write(os.urandom(16))
+        with open(f_irk, "rb") as f: cfg.irk = f.read(16)
+        dev = Device.from_config_with_hci(cfg, ti, ti)
+        reset = dev.host.reset
+        dev.host.reset = lambda *a, **k: reset(driver_factory=None)     # la puce est deja prete : pas de 2e micrologiciel
+        dev.keystore = JsonKeyStore("LEA", os.path.join(DONNEES, "cles.json"))
+        dev.pairing_config_factory = lambda c: PairingConfig(sc=True, mitm=False, bonding=True, delegate=PairingDelegate(local_initiator_key_distribution=PairingDelegate.KeyDistribution.DISTRIBUTE_ENCRYPTION_KEY),
+                                                          identity_address_type=PairingConfig.AddressType.RANDOM)   # pas l'adresse de Windows
+        await dev.power_on()
+        log.info("pile LE Audio prete")
+
+        srv = None
+        def presence(oui):
+            if oui and b"1-2" not in srv.actifs: srv.brancher(b"1-2")
+            if not oui: asyncio.get_running_loop().call_later(10, lambda: pont.ecs or srv.debrancher(b"1-2"))
+        pont = Pont(dev, mux, os.path.join(ICI, "lc3", "lc3.dll"), presence)
+        puce = PuceUSBIP(mux)
+        casque = CasqueUSBIP("Buds3 Pro", pont.son_recu, pont.lire_micro, pont.etat_windows)
+        srv = Serveur([puce, casque]); await srv.demarrer()
+        srv.brancher(b"1-1")
+        log.info("Bluetooth rendu a Windows")
+
+        taches = [asyncio.create_task(pont.veiller()), asyncio.create_task(pont.piloter()), asyncio.create_task(relancer_pilotes_le())]
+        async def bilan():
+            avant = None
+            while True:                                          # toutes les 10 min, seulement si quelque chose a bouge
+                await asyncio.sleep(600)
+                etat = (dict(mux.stats), dict(pont.stats))
+                if etat != avant: log.info("bilan : aiguilleur %s, pont %s", *etat); avant = etat
+        taches.append(asyncio.create_task(bilan()))
+        try:
+            if duree: await asyncio.sleep(duree)
+            else:                                                # jusqu'a l'arret, ou la perte de la puce (le lanceur relance alors)
+                fin = getattr(source, "terminated", None)
+                await (asyncio.shield(fin) if fin is not None else asyncio.Event().wait())
+                raise RuntimeError("puce Bluetooth perdue")
+        finally:
+            for t in taches: t.cancel()
+            try: await asyncio.wait_for(pont.arreter(), 3)
+            except Exception: pass
+            for e in list(pont.ecs):
+                try: await asyncio.wait_for(e.c.disconnect(), 2)
+                except Exception: pass
+            for b in list(srv.actifs): srv.debrancher(b)
+            log.info("arret")
+
+
+if __name__ == "__main__":
+    journal()
+    duree = float(sys.argv[1]) if len(sys.argv) > 1 else None
+    try:
+        asyncio.run(principal(duree))
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        log.exception("erreur fatale")
+        raise
