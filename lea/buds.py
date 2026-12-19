@@ -1,6 +1,6 @@
-# Les Buds en LE Audio : connexion, preparation, flux son + micro, et pont avec le casque USB virtuel.
+﻿# Les Buds en LE Audio : connexion, preparation, flux son + micro, et pont avec le casque USB virtuel.
 import asyncio
-import logging, struct, time
+import logging, os, struct, time
 from bumble import gatt
 from array import array
 from bumble import hci
@@ -153,16 +153,19 @@ class Pont:
         res = self.dev.address_resolver
         def annonce(adr, adt, rssi, d):
             n["annonces"] += 1
-            if not annonce_le_audio(d): return
-            n["le_audio"] += 1; autres.add(bytes(adr)[::-1].hex(":"))
             a = hci.Address(bytes(adr), adt)
             cles = res.resolving_keys if res else []
             ident = res.resolve(a) if cles and adt == 1 else None
+            if ident is not None:                                                 # nos Buds (cle connue), meme sans annoncer LE Audio
+                vus[str(ident)] = a; return
+            if not annonce_le_audio(d): return
+            n["le_audio"] += 1; autres.add(bytes(adr)[::-1].hex(":"))
             if ident is None and cles and not res.can_resolve_to(a): return        # seulement nos Buds appairees
             if not cles and rssi < -65: return                                     # premier appairage : Buds tout pres
             vus[str(ident or a)] = a
         await self.mux.balayer(annonce, duree)
-        (log.info if vus else log.debug)("recherche : %s, LE Audio vus %s, a nous %s", n, sorted(autres), list(vus))   # journal leger
+        self.n_recherches = getattr(self, "n_recherches", 0) + 1
+        (log.info if vus or autres or self.n_recherches % 6 == 1 else log.debug)("recherche : %s, LE Audio vus %s, a nous %s", n, sorted(autres), list(vus))   # journal leger
         return vus
 
     async def connecter(self, ident, adr):
@@ -214,9 +217,9 @@ class Pont:
             await self.reveil.wait(); self.reveil.clear()
             try:
                 if self.en_flux and (not self.voulu or not self.ecs or set(self.ecs) != set(self.flux_ecs)):
-                    if self.voulu and self.ecs:
-                        await self.arreter()                     # un ecouteur a change : on relance
-                    else:
+                    if self.voulu and self.ecs or not self.ecs:
+                        await self.arreter()                     # un ecouteur a change (ou plus aucun) : on coupe, puis on relance si besoin
+                    else:                                        # Windows a ferme son et micro : petit delai avant de couper
                         try: await asyncio.wait_for(self._attendre_voulu(), 4)   # petit delai avant de couper
                         except asyncio.TimeoutError: await self.arreter()
                         continue
@@ -230,6 +233,7 @@ class Pont:
 
     async def _attendre_voulu(self):
         while not self.voulu: await asyncio.sleep(0.2)
+        await asyncio.sleep(0)                                   # toujours rendre la main (sinon la boucle de pilotage peut figer tout)
         self.reveil.set()
 
     async def demarrer(self):

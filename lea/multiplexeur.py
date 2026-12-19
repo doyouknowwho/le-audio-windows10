@@ -58,6 +58,7 @@ class Multiplexeur:
         self.file = collections.deque()          # (hote|None, paquet, rappel)
         self.en_vol = None                       # (hote|None, opcode, rappel, t)
         self.proprio = {}                        # poignee -> Hote (ou "ignorer")
+        self.sur_connexion_windows = None        # rappel : Windows vient de connecter un appareil LE (souris...)
         self.chiffrement = {}                    # poignee -> paquets ACL retenus jusqu'a l'evenement de chiffrement
         self.creation_le = None                  # Hote qui attend une connexion LE
         self.creation_windows = None             # commande de creation LE de Windows mise de cote
@@ -66,13 +67,19 @@ class Multiplexeur:
         self.presence = None                     # rappel(adresse, type, rssi, donnees) pendant notre balayage
         self.balayage_interne = False            # vrai si c'est nous qui avons allume le balayage
         self.masquer = lambda donnees: False     # filtre : annonces a cacher a Windows (les Buds)
+        self.reserves = set()                    # adresses LE (ordre HCI) tenues par notre pile : souris relayee
+        self.creation_cachee = None              # creation de Windows vers une adresse reservee : jamais envoyee
+        self.a_remettre = False                  # creation de Windows annulee pour la notre, a remettre ensuite
         self.stats = collections.Counter()
         t = os.environ.get("LEA_TRACE")                 # journal complet des echanges, pour le diagnostic
         self.trace = open(t, "w", encoding="ascii") if t else None
-        self.t0 = time.monotonic()
+        self.t0 = time.monotonic(); self.trace_adr = None    # adresse visee par la derniere creation de Windows
 
     def tracer(self, sens, pkt):
-        if self.trace and not (pkt[0] == EVT and pkt[1] == 0x3E and len(pkt) > 3 and pkt[3] in ADV_REPORTS and sens == "puce>"):
+        annonce = pkt[0] == EVT and pkt[1] == 0x3E and len(pkt) > 3 and pkt[3] in ADV_REPORTS and sens == "puce>"
+        if annonce and self.trace and self.trace_adr and self.trace_adr in bytes(pkt):   # annonces d'un appareil suivi
+            self.trace.write(f"{time.monotonic() - self.t0:9.3f} annonce {bytes(pkt[:24]).hex(' ')}\n")
+        if self.trace and not annonce:
             self.trace.write(f"{time.monotonic() - self.t0:9.3f} {sens} {bytes(pkt[:40]).hex(' ')}{' ...' if len(pkt) > 40 else ''}\n")
             self.trace.flush()
 
@@ -129,6 +136,19 @@ class Multiplexeur:
             if op in SCAN_PARAMS: hote.params_balayage = pkt
             else: hote.balaye = bool(p[0]); hote.marche_balayage = pkt if p[0] else hote.marche_balayage
             if self.balayage_interne: self._arreter_balayage_interne()   # Windows reprend toujours la main
+        if hote is self.windows and op == OP_LE_CREATE_CANCEL and self.creation_cachee:
+            w = self.creation_cachee; self.creation_cachee = None
+            hote.livrer(cc(op))
+            pa = w[4 + (2 if struct.unpack_from("<H", w, 1)[0] == OP_LE_EXT_CREATE else 5):][:7]
+            ev = bytes([0x0A, 0x02, 0, 0, 0]) + pa + bytes(12 + 7)
+            return hote.livrer(bytes([EVT, 0x3E, len(ev)]) + ev)
+        if hote is self.windows and op in (0x2011, 0x2012) and bytes(p[1:7]) in self.reserves:
+            return hote.livrer(cc(op))                            # liste d'acceptation : la souris reste a nous
+        if hote is self.windows and op in (OP_LE_CREATE, OP_LE_EXT_CREATE):
+            filtre, pair = (p[0], bytes(p[3:9])) if op == OP_LE_EXT_CREATE else (p[4], bytes(p[6:12]))
+            if filtre == 0 and pair in self.reserves:              # Windows veut joindre la souris relayee : attente sans fin
+                self.creation_cachee = pkt
+                return hote.livrer(bytes([EVT, 0x0F, 4, 0, 1]) + struct.pack("<H", op))
         if hote is self.windows and op == OP_LE_CREATE_CANCEL and self.creation_le is not self.windows:
             # sa creation n'est pas sur la puce (mise de cote pendant la notre) : annuler ici, sans toucher a la notre
             if self.creation_windows:
@@ -140,7 +160,9 @@ class Multiplexeur:
             return hote.livrer(cc(op, b"\x0c"))
         if op in (OP_LE_CREATE, OP_LE_EXT_CREATE):
             if self.creation_le is None: self.creation_le = hote   # la connexion qui suivra sera la sienne
-            if hote is self.windows: self.creation_windows = pkt
+            if hote is self.windows:
+                self.creation_windows = pkt
+                self.trace_adr = bytes(pkt[7:13] if op == OP_LE_EXT_CREATE else pkt[10:16])
         self.file.append((hote, pkt, None)); self._pousser()
 
     def _reset_hote(self, hote):
@@ -157,7 +179,7 @@ class Multiplexeur:
             if self.creation_le is hote:
                 self.commande_interne_mux(bytes([CMD]) + struct.pack("<HB", OP_LE_CREATE_CANCEL, 0))
                 self.creation_le = "ignorer"
-            self.creation_windows = None
+            self.creation_windows = None; self.creation_cachee = None
         hote.livrer(cc(OP_RESET))
         log.info("reset simule pour %s", hote)
 
@@ -209,6 +231,8 @@ class Multiplexeur:
             if code == 0x03 and p[0] == 0: self.proprio[h] = self.windows
             if code == 0x05:
                 self.proprio.pop(h, None)
+            if code == 0x59 and isinstance(pr, Hote) and not (pr.masque_p2 >> 25) & 1:
+                pkt = bytes([EVT, 0x08, 4]) + bytes(p[:4])          # hote qui ne connait que l'ancien "chiffrement change" (Windows 10)
             if isinstance(pr, Hote): pr.livrer(pkt)
             if code in (0x05, 0x08, 0x59) and h in self.chiffrement:
                 for a in self.chiffrement.pop(h):
@@ -229,6 +253,7 @@ class Multiplexeur:
             if role == 0: self.creation_le = None
             if pr is self.windows and role == 0: self.creation_windows = None
             if statut == 0 and isinstance(pr, Hote): self.proprio[h] = pr
+            if statut == 0 and pr is self.windows and self.sur_connexion_windows: self.sur_connexion_windows()
             if pr is self.interne: self._reprendre_windows()
             if isinstance(pr, Hote): pr.livrer(pkt)
             return
@@ -254,15 +279,18 @@ class Multiplexeur:
             b = bytearray(pkt); b[9] = min(b[9], hote.part_le_acl) if b[9] else 0; pkt = bytes(b)
         if op == OP_LE_READ_BUFFER_V2 and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0:
             b = bytearray(pkt); b[9] = min(b[9], hote.part_le_acl) if b[9] else 0; pkt = bytes(b)
+        if op == 0x2003 and hote is self.windows and pkt[1] == 0x0E and statut == 0 and len(pkt) >= 15:
+            b = bytearray(pkt); b[11] &= 0xFE; pkt = bytes(b)      # "CIS hote" : active par notre pile, pas par Windows (comme en natif)
         return pkt
 
     # ------------------------------------------------------------------ priorite a notre connexion LE
-    async def avant_creation_interne(self):
-        """Libere l'initiateur LE : annule l'attente de fond de Windows et retient ses commandes."""
-        self.suspendu_windows = True
+    async def avant_creation_interne(self, suspendre=True):
+        """Libere l'initiateur LE : annule l'attente de fond de Windows et (si suspendre) retient ses commandes."""
+        self.suspendu_windows = suspendre
         while (self.en_vol and self.en_vol[0] is self.windows) or any(h is self.windows for h, _, _ in self.file):
             await asyncio.sleep(0.01)                  # laisser passer ce que Windows a deja envoye
         if self.creation_le is self.windows:
+            self.a_remettre = True
             self.creation_le = "ignorer"
             await self.commande(OP_LE_CREATE_CANCEL)
             for _ in range(100):                       # attendre l'evenement d'annulation (avale)
@@ -271,8 +299,8 @@ class Multiplexeur:
             self.creation_le = None
 
     def _reprendre_windows(self):
-        if not self.suspendu_windows: return
-        self.suspendu_windows = False
+        if not self.suspendu_windows and not self.a_remettre: return
+        self.suspendu_windows = False; self.a_remettre = False
         if self.creation_windows:                      # remettre l'attente de fond de Windows
             pkt = self.creation_windows; self.creation_le = self.windows
             def echec(e):
@@ -287,7 +315,7 @@ class Multiplexeur:
 
     # ------------------------------------------------------------------ balayage de presence (Buds)
     def _a_cacher(self, sous, p):
-        try: return any(self.masquer(d) for _, _, _, d in self._annonces(sous, p))
+        try: return any(self.masquer(d) or bytes(a) in self.reserves for a, _, _, d in self._annonces(sous, p))
         except Exception: return False
 
     def _annonces(self, sous, p):

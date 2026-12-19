@@ -1,6 +1,7 @@
 # Serveur USB/IP local : sert a Windows deux appareils USB virtuels (pilote usbip-win2, signe Microsoft).
 #  1-1 : la puce Bluetooth virtuelle (Windows y branche son Bluetooth normal) ;
-#  1-2 : le casque « Buds3 Pro » (Windows y branche son pilote audio normal).
+#  1-2 : le casque « Buds3 Pro » (Windows y branche son pilote audio normal) ;
+#  1-3 et suivants : souris/claviers Bluetooth LE relayes par notre pile (HID USB).
 import asyncio, collections, heapq, logging, struct, subprocess, threading, time
 
 log = logging.getLogger("lea.usbip")
@@ -299,3 +300,69 @@ class CasqueUSBIP(Appareil):
 
     def annuler(self, seq):
         self.annules.add(seq); return True
+
+
+# ====================================================================== souris (ou clavier) Bluetooth relayee
+class HidUSBIP(Appareil):
+    """Peripherique HID USB qui reprend la carte de rapports d'un appareil Bluetooth LE (HID over GATT).
+    Entrees : envoyer(rapport) ; sorties de Windows : sortie(id, type, donnees) ; lecture : lire(id, type) -> coroutine."""
+    interfaces = [(3, 0, 0)]
+
+    def __init__(self, busid, vid, pid, fabricant, nom, carte, sortie, lire):
+        self.busid, self.vid, self.pid = busid, vid, pid
+        self.carte, self.sortie, self.lire = carte, sortie, lire
+        self.DEV = struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x0200, 0, 0, 0, 64, vid, pid, 0x0100, 1, 2, 3, 1)
+        self.CHAINES = {0: bytes([4, 3, 0x09, 0x04]), 1: chaine(fabricant), 2: chaine(nom), 3: chaine(busid.decode())}
+        self.HID = bytes([9, 0x21, 0x11, 0x01, 0, 1, 0x22]) + struct.pack("<H", len(carte))
+        d = bytes([9, 4, 0, 0, 2, 3, 0, 0, 0]) + self.HID
+        d += bytes([7, 5, 0x81, 0x03]) + struct.pack("<H", 64) + bytes([1])
+        d += bytes([7, 5, 0x01, 0x03]) + struct.pack("<H", 64) + bytes([1])
+        self.CONF = bytes([9, 2]) + struct.pack("<H", 9 + len(d)) + bytes([1, 1, 0, 0xA0, 50]) + d
+        self.w = None; self.urbs = collections.deque(); self.attente = collections.deque(maxlen=64)
+
+    def ouvrir(self, w):
+        self.w = w; self.urbs.clear(); self.attente.clear()
+    def fermer(self):
+        self.w = None; self.urbs.clear()
+
+    def envoyer(self, rapport):
+        if not self.w: return
+        self.attente.append(rapport); self.pomper()
+
+    def pomper(self):
+        while self.attente and self.urbs:
+            seq, taille = self.urbs.popleft()
+            self.ret(seq, 1, 1, 0, self.attente.popleft()[:taille])
+
+    def urb(self, seq, sens, ep, setup, data, npaq, desc):
+        if ep == 0:
+            rt, req, val, idx, lg = struct.unpack("<BBHHH", setup)
+            if rt == 0x81 and req == 6:                                   # descripteurs HID
+                rep = self.carte if val >> 8 == 0x22 else self.HID if val >> 8 == 0x21 else None
+                return self.ret(seq, 1, 0, 0, rep[:lg]) if rep is not None else self.ret(seq, 1, 0, EPIPE)
+            if rt == 0x21 and req in (0x0A, 0x0B): return self.ret(seq, 0, 0, 0)          # SET_IDLE / SET_PROTOCOL
+            if rt == 0x21 and req == 0x09:                                                 # SET_REPORT
+                self.sortie(val & 0xFF, val >> 8, bytes(data[1:] if val & 0xFF and data[:1] == bytes([val & 0xFF]) else data))
+                return self.ret(seq, 0, 0, 0, longueur=len(data))
+            if rt == 0xA1 and req == 0x02: return self.ret(seq, 1, 0, 0, b"\0")             # GET_IDLE
+            if rt == 0xA1 and req == 0x03: return self.ret(seq, 1, 0, 0, b"\x01")           # GET_PROTOCOL : rapports
+            if rt == 0xA1 and req == 0x01:                                                 # GET_REPORT : lu sur l'appareil
+                async def lire():
+                    try:
+                        v = await asyncio.wait_for(self.lire(val & 0xFF, val >> 8), 3)
+                        self.ret(seq, 1, 0, 0, ((bytes([val & 0xFF]) if val & 0xFF else b"") + v)[:lg])
+                    except Exception:
+                        self.ret(seq, 1, 0, EPIPE)
+                asyncio.get_running_loop().create_task(lire()); return
+            return self.ret(seq, sens, 0, EPIPE)
+        if ep == 1 and sens == 1:
+            self.urbs.append((seq, self.lg)); self.pomper(); return
+        if ep == 1 and sens == 0:                                                          # rapport de sortie
+            if data: self.sortie(None, 2, bytes(data))                                    # id eventuel en tete
+            return self.ret(seq, 0, 1, 0, longueur=len(data))
+        self.ret(seq, sens, ep, EPIPE)
+
+    def annuler(self, seq):
+        for u in list(self.urbs):
+            if u[0] == seq: self.urbs.remove(u); return True
+        return False

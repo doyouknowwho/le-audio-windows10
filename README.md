@@ -25,8 +25,12 @@ codec LC3) règle ça, mais Microsoft ne le propose que sur Windows 11.
   - la remise à zéro de chaque hôte est simulée.
 - **Windows garde son Bluetooth.** `lea/usbip.py` lui présente, par
   [usbip-win2](https://github.com/vadimgrn/usbip-win2), une fausse puce USB aux identifiants Intel.
-  Windows y charge son pilote Intel habituel : la page Bluetooth, la souris et les enceintes marchent
-  comme avant.
+  Windows y charge son pilote Intel habituel : la page Bluetooth et les enceintes marchent comme avant.
+- **Les souris et claviers Bluetooth LE sont relayés.** Sous la fausse puce, le pilote HID LE de
+  Windows 10 refuse de démarrer (`0xC00000E5`, cause non trouvée). `lea/souris.py` se connecte donc
+  lui-même à chaque appareil HID LE déjà appairé, avec la clé que Windows a gardée (pas de nouvel
+  appairage). Windows reçoit à la place une souris USB virtuelle qui reprend la carte de rapports de
+  l'appareil, et le multiplexeur lui cache l'appareil Bluetooth.
 - **Les écouteurs deviennent un casque USB.** `lea/usbip.py` présente aussi un casque USB audio classe 1
   (« Casque / Microphone (Buds3 Pro) »). Windows utilise son propre pilote audio : aucun pilote audio à
   signer.
@@ -77,6 +81,14 @@ Il rend la puce au pilote Intel.
   Windows, Windows retombe en mode classique et son pilote HID de souris échoue (`0xC00000E5`). On
   passe donc tout en commandes étendues, avec un vrai `HCI_Reset` juste après le chargement du
   micrologiciel.
+- **Windows 10 ignore l'événement 0x59** (« chiffrement changé » v2, activé par Bumble). Sans
+  traduction en ancien événement 0x08, Windows n'envoie plus rien à l'appareil après le chiffrement.
+- **IRK et adresse statique.** Si Bumble connaît l'IRK d'un appareil, il cherche une adresse privée
+  avant chaque connexion. Une souris à adresse statique n'est alors jamais trouvée : ne pas lui donner
+  d'IRK. `JsonKeyStore.update` fusionne avec l'ancienne entrée : l'effacer d'abord.
+- **Boucle qui ne rend pas la main.** Une coroutine qui boucle sans jamais suspendre fige toute la
+  pile, souris comprise. Une sentinelle (fil à part) note la pile et quitte après 8 s figées ; le
+  lanceur relance.
 - **Ordre des paquets.** Événements et données arrivent par deux tuyaux USB différents. Les clés
   d'appairage peuvent donc arriver une milliseconde avant l'événement « chiffrement activé ». Il
   faut retenir ces données jusqu'à l'événement.
@@ -93,7 +105,8 @@ Il rend la puce au pilote Intel.
 ## Limites
 
 - Testé seulement avec des Galaxy Buds3 Pro et une AX210.
-- Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs.
+- Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs, logiciels
+  propres aux souris (Logi Options+…) à travers le relais.
 
 ## Licence
 

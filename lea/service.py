@@ -17,6 +17,7 @@ from bumble import hci
 from lea.multiplexeur import Multiplexeur, TransportInterne
 from lea.usbip import Serveur, PuceUSBIP, CasqueUSBIP
 from lea.buds import Pont, SON_HZ, MIC_HZ
+from lea.souris import Relais, appareils_hid, cles_windows
 
 JOURNAL = os.environ.get("LEA_JOURNAL", os.path.join(DONNEES, "lea.txt"))
 log = logging.getLogger("lea")
@@ -27,12 +28,13 @@ def journal():
     h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s", "%d/%m %H:%M:%S"))
     logging.basicConfig(level=logging.WARNING, handlers=[h])
     logging.getLogger("lea").setLevel(logging.INFO)
+    logging.getLogger("bumble.gatt_client").setLevel(logging.ERROR)   # notifications de la souris avant l'abonnement : normal
     if os.environ.get("LEA_TRACE"): logging.getLogger("bumble.smp").setLevel(logging.DEBUG)
 
 
 RELANCE_PS = r"""
 $n = 0
-Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHLEDEVICE\*' -and $_.Status -eq 'Error' } | ForEach-Object {
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHLEDEVICE\*' -and $_.InstanceId -notlike 'BTHLEDEVICE\{00001812*' -and $_.Status -eq 'Error' } | ForEach-Object {
   $k = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters\WudfDiagnostics\Restart"
   Remove-Item $k -ErrorAction SilentlyContinue
   $r = pnputil /restart-device "$($_.InstanceId)" 2>&1 | Select-Object -Last 1
@@ -40,6 +42,17 @@ Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'BTHLEDEVICE\*' 
   "$($_.FriendlyName) : $s ($r)"; $n++ }
 "relances : $n"
 """
+
+
+async def relancer_ko():
+    """Relance les pilotes LE de Windows en echec (pilote souris qui echoue a la connexion)."""
+    p = await asyncio.create_subprocess_exec("powershell.exe", "-NoProfile", "-Command", RELANCE_PS,
+                                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                                             creationflags=0x08000000)
+    sortie, _ = await p.communicate()
+    lignes = [l.strip() for l in sortie.decode("cp850", "replace").splitlines() if l.strip()]
+    if lignes and lignes[-1] != "relances : 0":
+        for l in lignes: log.info("pilotes LE : %s", l)
 
 
 async def relancer_pilotes_le(attente=20):
@@ -52,6 +65,7 @@ async def relancer_pilotes_le(attente=20):
     sortie, _ = await p.communicate()
     for l in sortie.decode("cp850", "replace").splitlines():
         if l.strip(): log.info("pilotes LE : %s", l.strip())
+    if not os.environ.get("LEA_REPARER"): return       # plus necessaire depuis la traduction du "chiffrement change" (essai)
     await asyncio.sleep(5)
     # ceux qui retombent en echec n'ont jamais lu l'appareil par cette puce : connexion en boucle jusqu'au reveil
     p = await asyncio.create_subprocess_exec("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -67,7 +81,26 @@ async def relancer_pilotes_le(attente=20):
         if p.returncode is None: p.kill()
 
 
+def sentinelle(boucle):
+    """Fil a part : si la boucle asyncio ne repond plus 8 s, note la pile de chaque fil et quitte (le lanceur relance)."""
+    import threading, traceback
+    vu = [time.monotonic()]
+    def battre():
+        vu[0] = time.monotonic(); boucle.call_later(1, battre)
+    boucle.call_soon_threadsafe(battre)
+    def guetter():
+        while True:
+            time.sleep(2)
+            if time.monotonic() - vu[0] > 8:
+                for tid, f in sys._current_frames().items():
+                    log.error("boucle figee, fil %s :\n%s", tid, "".join(traceback.format_stack(f)[-12:]))
+                for h in logging.getLogger().handlers: h.flush()
+                os._exit(3)
+    threading.Thread(target=guetter, daemon=True).start()
+
+
 async def principal(duree=None):
+    sentinelle(asyncio.get_running_loop())
     async with await open_transport("usb:8087:0032") as (source, sink):
         host = Host(source, sink); await host.reset()                  # micrologiciel Intel + remise a zero
         await host.send_sync_command(hci.HCI_Reset_Command())          # efface le mode "etendu" pose par l'init de Bumble
@@ -107,13 +140,29 @@ async def principal(duree=None):
         srv.brancher(b"1-1")
         log.info("Bluetooth rendu a Windows")
 
-        taches = [asyncio.create_task(pont.veiller()), asyncio.create_task(pont.piloter()), asyncio.create_task(relancer_pilotes_le())]
+        verif = {}
+        async def apres_connexion():                              # le pilote souris echoue parfois a la connexion : le relancer
+            for d in (4, 10):
+                await asyncio.sleep(d); await relancer_ko()
+        def windows_connecte():
+            t = verif.get("t")
+            if not t or t.done(): verif["t"] = asyncio.create_task(apres_connexion())
+        if os.environ.get("LEA_REPARER"): mux.sur_connexion_windows = windows_connecte
+        taches = [] if os.path.exists(os.path.join(DONNEES, "sans_recherche")) else [asyncio.create_task(pont.veiller())]   # essai
+        taches += [asyncio.create_task(pont.piloter()), asyncio.create_task(relancer_pilotes_le())]
+        radio = str(getattr(adr, "bd_addr", "")).split("/")[0].replace(":", "").lower()
+        relais = []
+        for a, vid, pid in appareils_hid():                   # souris/claviers LE : relayes en HID USB (voir souris.py)
+            try: cles_windows(radio, a)
+            except OSError: continue                          # pas appaire sur cette puce
+            r = Relais(dev, mux, srv, pont.verrou_creation, radio, a, vid, pid, b"1-%d" % (3 + len(relais)), DONNEES)
+            relais.append(r); taches.append(asyncio.create_task(r.demarrer()))
         async def bilan():
             avant = None
             while True:                                          # toutes les 10 min, seulement si quelque chose a bouge
                 await asyncio.sleep(600)
-                etat = (dict(mux.stats), dict(pont.stats))
-                if etat != avant: log.info("bilan : aiguilleur %s, pont %s", *etat); avant = etat
+                etat = (dict(mux.stats), dict(pont.stats), {r.nom: dict(r.stats) for r in relais})
+                if etat != avant: log.info("bilan : aiguilleur %s, pont %s, relais %s", *etat); avant = etat
         taches.append(asyncio.create_task(bilan()))
         try:
             if duree: await asyncio.sleep(duree)

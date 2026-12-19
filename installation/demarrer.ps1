@@ -35,10 +35,16 @@ function Poser($inf, $nom) {
   } finally { Reprise }
 }
 function Rendre {
-  $intel = (Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\ibtusb.inf' } | Sort-Object Version -Descending | Select-Object -First 1).Driver
-  if (-not $intel) { $intel = 'oem135.inf' }
-  Poser "C:\Windows\INF\$intel" 'Intel'
-  Ecrire "puce rendue a Windows : $(Service)"
+  # Plusieurs paquets Intel s'appellent ibtusb.inf (pas tous pour cette puce) : d'abord celui deja utilise
+  # par la puce virtuelle (meme identifiants), puis tous les autres, jusqu'a ce que Windows reprenne la puce.
+  $connus = @(Get-PnpDevice | Where-Object { $_.InstanceId -like 'USB\VID_8087&PID_0032\*' -and $_.InstanceId -ne $id } |
+              ForEach-Object { (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data })
+  $tous = @(Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\ibtusb.inf' } | Sort-Object Version -Descending | ForEach-Object { $_.Driver })
+  foreach ($intel in ($connus + $tous | Where-Object { $_ } | Select-Object -Unique)) {
+    Poser "C:\Windows\INF\$intel" 'Intel'
+    if ((Service) -eq 'BTHUSB') { break }
+  }
+  Ecrire "puce rendue a Windows : $(Service) ($intel)"
 }
 
 if (Test-Path "$data\desactive") { Ecrire 'desactive : puce laissee a Windows'; if ((Service) -ne 'BTHUSB') { Rendre }; exit }
@@ -56,6 +62,7 @@ while ($true) {
   if ((Service) -ne 'WinUSB') { Poser "$ici\pilote\lea-winusb.inf" 'LE Audio maison'; Ecrire ("puce prise : $(Service), etat 0x{0:X8}" -f (Etat)) }
   if ((Service) -eq 'WinUSB' -and -not ((Etat) -band 0x100)) {
     $env:LEA_DONNEES = $data; $env:LEA_JOURNAL = "$data\journaux\lea.txt"
+    if (Test-Path "$data\tracer") { $env:LEA_TRACE = "$data\journaux\trace.txt" } else { Remove-Item Env:LEA_TRACE -ErrorAction SilentlyContinue }   # diagnostic
     $p = Start-Process "$ici\python\python.exe" -ArgumentList '-I', '-X', 'utf8', "`"$ici\lea\service.py`"" -WindowStyle Hidden -PassThru
     try { $p.PriorityClass = 'AboveNormal' } catch {}
     $p.WaitForExit()

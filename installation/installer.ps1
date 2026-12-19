@@ -31,7 +31,7 @@ Copier "$source\.venv\Lib\site-packages" "$dest\python\Lib\site-packages" @('pip
 
 # 3. le programme
 New-Item -ItemType Directory -Force "$dest\lea", "$dest\lc3", "$dest\firmware", "$dest\pilote" | Out-Null
-foreach ($f in 'multiplexeur.py', 'usbip.py', 'buds.py', 'service.py', 'reparer_le.ps1') { Copy-Item "$source\lea\$f" "$dest\lea\" -Force }
+Get-ChildItem "$source\lea" -File | Where-Object { $_.Extension -in '.py', '.ps1' } | ForEach-Object { Copy-Item $_.FullName "$dest\lea\" -Force }
 foreach ($f in 'lc3.dll', 'lc3.py', 'LICENSE') { Copy-Item "$source\lc3\$f" "$dest\lc3\" -Force }
 Copy-Item "$source\firmware\*" "$dest\firmware\" -Force
 foreach ($f in 'pilote.exe', 'lea-winusb.inf', 'lea-winusb.cat', 'lea-certificat.cer') { Copy-Item "$source\pilote\$f" "$dest\pilote\" -Force }
