@@ -101,6 +101,11 @@ Il rend la puce au pilote Intel.
   l'un part en classique et l'autre en LE Audio : son d'un seul côté, réduction de bruit cassée.
 - **Rattrapage de vitesse.** Retirer un échantillon brut à chaque bloc fait grésiller : on étire le
   bloc par interpolation, avec une marge pour ne pas corriger en permanence.
+- **Envois annulés à oublier au débranchement.** Quand le casque virtuel disparaît, Windows annule
+  ses envois de son en attente. Leurs numéros reviennent au branchement suivant : si on les garde
+  comme « annulés », les nouveaux envois restent sans réponse et l'audio des navigateurs se fige.
+- **Pilotage du son increvable.** Une déconnexion pendant un échange GATT annule l'attente en cours
+  (CancelledError, qui n'est pas une Exception) : la tâche de pilotage mourait en silence.
 - **Gauche et droite ensemble.** Les deux trames d'un même intervalle sont écrites l'une après
   l'autre, une fois qu'il y a de la place pour les deux, sinon une oreille peut prendre 10 ms de
   retard.

@@ -92,8 +92,13 @@ def sentinelle(boucle):
     f_pile = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "LE Audio maison", "pile")
     def taches():                                         # diagnostic a la demande : ou attend chaque tache
         for t in asyncio.all_tasks(boucle):
-            pile = t.get_stack(limit=3)
-            log.warning("tache %s : %s", t.get_name(), " <- ".join("%s:%d" % (fr.f_code.co_name, fr.f_lineno) for fr in pile))
+            c, ch = t.get_coro(), []
+            while c is not None and len(ch) < 12:        # suit la chaine des await jusqu'au point d'attente reel
+                fr = getattr(c, "cr_frame", None) or getattr(c, "gi_frame", None)
+                if fr is None: break
+                ch.append("%s:%d" % (fr.f_code.co_name, fr.f_lineno))
+                c = getattr(c, "cr_await", None) or getattr(c, "gi_yieldfrom", None)
+            log.warning("tache %s : %s", t.get_name(), " -> ".join(ch))
     def guetter():
         while True:
             time.sleep(2)
@@ -142,7 +147,7 @@ async def principal(duree=None):
         srv = None
         def presence(oui):
             if oui and b"1-2" not in srv.actifs: srv.brancher(b"1-2")
-            if not oui: asyncio.get_running_loop().call_later(10, lambda: pont.ecs or srv.debrancher(b"1-2"))
+            if not oui: asyncio.get_running_loop().call_later(3, lambda: pont.ecs or srv.debrancher(b"1-2"))    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
         pont = Pont(dev, mux, os.path.join(ICI, "lc3", "lc3.dll"), presence)
         puce = PuceUSBIP(mux)
         casque = CasqueUSBIP("Buds3 Pro", pont.son_recu, pont.lire_micro, pont.etat_windows)

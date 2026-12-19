@@ -118,7 +118,7 @@ class Ecouteur:
     def pref(self, aid, k, d): return self.cfg.get(aid, {}).get(k, d)
 
     async def preparer(self):
-        c = self.c
+        c = self.c; t0 = time.monotonic()
         if not c.is_encrypted:
             try: await asyncio.wait_for(c.encrypt(), 10)
             except Exception as x:
@@ -129,7 +129,9 @@ class Ecouteur:
         async def decouvrir():
             for sv in await peer.discover_services([gatt.GATT_PUBLISHED_AUDIO_CAPABILITIES_SERVICE, gatt.GATT_AUDIO_STREAM_CONTROL_SERVICE]):
                 await peer.discover_characteristics(service=sv)
+        t1 = time.monotonic()
         await asyncio.wait_for(decouvrir(), 30)
+        t2 = time.monotonic()
         pacs = peer.create_service_proxy(PublishedAudioCapabilitiesServiceProxy)
         self.ascs = peer.create_service_proxy(AudioStreamControlServiceProxy)
         if not pacs or not self.ascs: raise RuntimeError("pas de service LE Audio")
@@ -150,7 +152,9 @@ class Ecouteur:
             if ch: self.source = (bytes(await self.ascs.source_ase[0].read_value())[0],) + ch
         # voie : 0 gauche, 1 droite, 2 les deux (melange)
         self.voie = 0 if self.alloc_son & 0x01 and not self.alloc_son & 0x02 else 1 if self.alloc_son & 0x02 and not self.alloc_son & 0x01 else 2
-        log.info("%s pret : son %s, micro %s, voie %s", self.nom, self.sink, self.source, self.voie)
+        log.info("%s pret : son %s, micro %s, voie %s (chiffrement %.1f s, decouverte %.1f s, lectures %.1f s, intervalle %.2f ms)",
+                 self.nom, self.sink, self.source, self.voie, t1 - t0, t2 - t1, time.monotonic() - t2,
+                 getattr(getattr(c, "parameters", None), "connection_interval", 0))
 
 
 class Pont:
@@ -194,7 +198,8 @@ class Pont:
     # ------------------------------------------------------------ connexion des Buds
     async def chercher(self, duree=2.0):
         vus = {}; n = {"annonces": 0, "le_audio": 0}; autres = set()
-        res = self.dev.address_resolver
+        res = self.dev.address_resolver; trouve = asyncio.Event()
+        deja = {str(e.c.peer_address) for e in self.ecs}
         def annonce(adr, adt, rssi, d):
             n["annonces"] += 1
             a = hci.Address(bytes(adr), adt)
@@ -207,7 +212,9 @@ class Pont:
             if ident is None and cles and not res.can_resolve_to(a): return        # seulement nos Buds appairees
             if not cles and rssi < -65: return                                     # premier appairage : Buds tout pres
             vus[str(ident or a)] = a
-        await self.mux.balayer(annonce, duree)
+            if str(ident or a) not in deja and not trouve.is_set() and not n.get("fin"):   # une Buds qui manquait :
+                n["fin"] = 1; asyncio.get_running_loop().call_later(0.3, trouve.set)       # encore 0,3 s pour l'autre, puis on y va
+        await self.mux.balayer(annonce, duree, trouve)
         self.n_recherches = getattr(self, "n_recherches", 0) + 1
         (log.info if vus or autres or self.n_recherches % 6 == 1 else log.debug)("recherche : %s, LE Audio vus %s, a nous %s", n, sorted(autres), list(vus))   # journal leger
         return vus
@@ -234,7 +241,7 @@ class Pont:
                 prep.cancel(); raise RuntimeError("perdue pendant la mise en route" if coupe.done() else "mise en route trop longue")
             prep.result()
             if c.handle is None or not e.sink: raise RuntimeError("ecouteur inutilisable")
-            self.ecs.append(e); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
+            self.ecs.append(e); self.t_connexion = time.monotonic(); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
             self.sur_presence(True); self.reveil.set()
         except Exception as x:
             log.info("connexion %s impossible : %s %s", ident, type(x).__name__, x)
@@ -245,6 +252,7 @@ class Pont:
         if e in self.ecs: self.ecs.remove(e)
         log.info("deconnecte : %s (raison %s), reste %d", e.nom, raison, len(self.ecs))
         if not self.ecs: self.sur_presence(False)
+        self.t_perte = time.monotonic()
         self.reveil.set(); self.perte.set()
 
     async def veiller(self):
@@ -257,7 +265,10 @@ class Pont:
                     await asyncio.gather(*(self.connecter(ident, adr) for ident, adr in vus.items()))
                 except Exception as x:
                     log.warning("recherche : %s %s", type(x).__name__, x)
-                pause = 10                     # Buds sorties du boitier : trouvees en 10 s au plus
+                recent = time.monotonic() - getattr(self, "t_perte", 0) < 120
+                pause = 3 if recent else 10    # juste apres une perte : on cherche souvent (retour rapide), sinon toutes les 10 s
+                if len(self.ecs) == 1 and time.monotonic() - getattr(self, "t_connexion", 0) < 60:
+                    pause = 0.5                # une oreille vient d'arriver, l'autre suit : on la cherche aussitot (une minute au plus)
             self.perte.clear()
             try: await asyncio.wait_for(self.perte.wait(), pause if len(self.ecs) < 2 else None)
             except asyncio.TimeoutError: pass
@@ -265,6 +276,17 @@ class Pont:
 
     # ------------------------------------------------------------ pilotage du flux
     async def piloter(self):
+        """Ne meurt jamais : une erreur imprevue est notee, puis le pilotage reprend (sinon plus de son du tout)."""
+        while True:
+            try: await self._piloter()
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling(): raise
+                log.warning("pilotage : annulation parasite, on reprend")
+            except BaseException as x:
+                log.exception("pilotage tombe (%s), on reprend", type(x).__name__)
+            await asyncio.sleep(1); self.reveil.set()
+
+    async def _piloter(self):
         while True:
             await self.reveil.wait(); self.reveil.clear()
             try:

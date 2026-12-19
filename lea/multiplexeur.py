@@ -356,7 +356,7 @@ class Multiplexeur:
         except Exception as x:
             log.warning("annonce illisible : %s", x)
 
-    async def balayer(self, rappel, duree):
+    async def balayer(self, rappel, duree, fin=None):
         """Ecoute les annonces pendant `duree` s avec nos reglages (sans filtre), puis rend a Windows les siens.
         Toute commande de recherche de Windows pendant ce temps lui rend aussitot la main."""
         self.presence = rappel
@@ -368,7 +368,10 @@ class Multiplexeur:
             if self.balayage_interne:
                 e = await self.commande(OP_LE_SCAN_ENABLE, b"\x01\x01" + bytes(4))
                 if len(e) > 6 and e[6]: log.info("recherche refusee par la puce : %#x", e[6])
-            await asyncio.sleep(duree)
+            if fin is None: await asyncio.sleep(duree)
+            else:                                                # arret des que l'appelant a trouve ce qu'il cherchait
+                try: await asyncio.wait_for(fin.wait(), duree)
+                except asyncio.TimeoutError: pass
         finally:
             self.presence = None
             if self.balayage_interne:

@@ -259,10 +259,11 @@ class CasqueUSBIP(Appareil):
 
     def ouvrir(self, w):
         self.w = w; self.ouverts = {1: False, 2: False}; self.fin = {}
-        if not self.horloge:
+        self.annules.clear()                               # les numeros d'envoi repartent de zero a chaque branchement :
+        if not self.horloge:                               # garder les anciens annules ferait ignorer les nouveaux (son fige)
             self.horloge = Horloge(asyncio.get_running_loop()); self.horloge.start()
     def fermer(self):
-        self.w = None
+        self.w = None; self.annules.clear()
         if self.horloge: self.horloge.vider()
         if any(self.ouverts.values()): self.ouverts = {1: False, 2: False}; self.sur_etat(False, False)
 
@@ -284,10 +285,12 @@ class CasqueUSBIP(Appareil):
         if sens == 0:
             self.sur_son(b"".join(data[o:o + n] for o, n, _, _ in paqs))
             iso = b"".join(struct.pack(">IIIi", o, n, n, 0) for o, n, _, _ in paqs)
-            f = lambda: self.ret(seq, 0, ep, 0, b"", npaq=npaq, iso=iso, longueur=sum(p[1] for p in paqs)) if seq not in self.annules else None
+            def f():
+                if seq in self.annules: self.annules.discard(seq); return
+                self.ret(seq, 0, ep, 0, b"", npaq=npaq, iso=iso, longueur=sum(p[1] for p in paqs))
         else:
             def f():                                       # le micro est lu au moment de rendre le lot
-                if seq in self.annules: return
+                if seq in self.annules: self.annules.discard(seq); return
                 corps, iso = bytearray(), b""
                 for o, n, _, _ in paqs:
                     k = min(n, self.OCT_MIC); corps += self.lire_micro(k); iso += struct.pack(">IIIi", o, n, k, 0)
