@@ -17,8 +17,24 @@ HID, CARTE, RAPPORT = gatt.GATT_HUMAN_INTERFACE_DEVICE_SERVICE, gatt.GATT_REPORT
 REF, CCCD = gatt.GATT_REPORT_REFERENCE_DESCRIPTOR, gatt.GATT_CLIENT_CHARACTERISTIC_CONFIGURATION_DESCRIPTOR
 # Balayage pendant l'attente de reconnexion : comme Windows en natif (18 ms toutes les 118 ms, ~15 %)
 ATTENTE_INTERVALLE, ATTENTE_FENETRE = 118.125, 18.125
-PARAMS = {hci.Phy.LE_1M: ConnectionParametersPreferences(connection_interval_min=7.5, connection_interval_max=11.25,
+# Intervalle radio de la souris calé sur celui du son (10 ms) : sinon les deux se percutent sans cesse,
+# la souris rame et la puce refuse d'ouvrir le son + micro (erreur 0x3E).
+PARAMS = {hci.Phy.LE_1M: ConnectionParametersPreferences(connection_interval_min=10, connection_interval_max=10,
                                                           max_latency=44, supervision_timeout=2160)}
+
+
+def caler_intervalles():
+    """Demande d'intervalle d'un appareil : on prend un multiple de 10 ms s'il y en a un dans sa plage."""
+    from bumble import l2cap
+    vieux = l2cap.ChannelManager.on_l2cap_connection_parameter_update_request
+    if getattr(vieux, "cale", False): return
+    def nouveau(self, connection, cid, request):
+        lo, hi = request.interval_min, request.interval_max
+        v = next((m for m in range(8, 3201, 8) if lo <= m <= hi), None)
+        if v: request.interval_min = request.interval_max = v    # jamais hors de ce que l'appareil demande (les Buds raccrochent sinon)
+        return vieux(self, connection, cid, request)
+    nouveau.cale = True
+    l2cap.ChannelManager.on_l2cap_connection_parameter_update_request = nouveau
 
 
 def _valeur(cle, nom, defaut=None):

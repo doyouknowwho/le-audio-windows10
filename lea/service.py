@@ -17,7 +17,8 @@ from bumble import hci
 from lea.multiplexeur import Multiplexeur, TransportInterne
 from lea.usbip import Serveur, PuceUSBIP, CasqueUSBIP
 from lea.buds import Pont, SON_HZ, MIC_HZ
-from lea.souris import Relais, appareils_hid, cles_windows
+from lea.souris import Relais, appareils_hid, cles_windows, caler_intervalles
+caler_intervalles()
 
 JOURNAL = os.environ.get("LEA_JOURNAL", os.path.join(DONNEES, "lea.txt"))
 log = logging.getLogger("lea")
@@ -88,9 +89,18 @@ def sentinelle(boucle):
     def battre():
         vu[0] = time.monotonic(); boucle.call_later(1, battre)
     boucle.call_soon_threadsafe(battre)
+    f_pile = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "LE Audio maison", "pile")
+    def taches():                                         # diagnostic a la demande : ou attend chaque tache
+        for t in asyncio.all_tasks(boucle):
+            pile = t.get_stack(limit=3)
+            log.warning("tache %s : %s", t.get_name(), " <- ".join("%s:%d" % (fr.f_code.co_name, fr.f_lineno) for fr in pile))
     def guetter():
         while True:
             time.sleep(2)
+            if os.path.exists(f_pile):
+                try: os.remove(f_pile)
+                except OSError: pass
+                boucle.call_soon_threadsafe(taches)
             if time.monotonic() - vu[0] > 8:
                 for tid, f in sys._current_frames().items():
                     log.error("boucle figee, fil %s :\n%s", tid, "".join(traceback.format_stack(f)[-12:]))

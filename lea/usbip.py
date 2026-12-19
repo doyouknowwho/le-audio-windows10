@@ -293,8 +293,8 @@ class CasqueUSBIP(Appareil):
                     k = min(n, self.OCT_MIC); corps += self.lire_micro(k); iso += struct.pack(">IIIi", o, n, k, 0)
                 self.ret(seq, 1, ep, 0, bytes(corps), npaq=npaq, iso=iso)
         now = time.perf_counter(); idx = 1 if sens == 0 else 2
-        fin = max(now, self.fin.get(idx, now)) + npaq / 1000
-        if fin - now > 0.2: fin = now + npaq / 1000
+        fin = self.fin.get(idx, now) + npaq / 1000         # horloge continue : 1 ms par paquet, sans cumuler nos retards
+        if fin < now - 0.05: fin = now + npaq / 1000      # flux qui (re)demarre apres un silence
         self.fin[idx] = fin
         self.horloge.plus_tard(fin, f)
 

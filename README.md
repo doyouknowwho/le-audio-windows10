@@ -36,7 +36,10 @@ codec LC3) règle ça, mais Microsoft ne le propose que sur Windows 11.
   signer.
 - **`lea/buds.py` diffuse le son en continu.** Le flux LE Audio est ouvert d'emblée en mode
   conversation : son 48 kHz vers chaque écouteur, micro 32 kHz, codec LC3. L'ouverture du micro ne
-  coupe donc jamais le son.
+  coupe donc jamais le son. Le débit est le plus haut que les écouteurs acceptent : 155 octets par
+  trame de 10 ms (LC3 48_6, 124 kbit/s par oreille), en contexte « jeu » : en contexte
+  « conversation », les écouteurs appliquent leur traitement d'appel et la musique devient terne.
+  Repli automatique (conversation, puis 96 et 80 kbit/s) si le lien radio est refusé ou sature.
 - **Il est installé en tâche au démarrage** (compte SYSTEM, `installation/`). S'il plante trois fois
   en dix minutes, la puce est rendue au pilote Intel : on ne reste jamais sans Bluetooth.
 
@@ -45,7 +48,7 @@ Mesuré sur un portable :
 | Situation | Processeur | Mémoire |
 |---|---|---|
 | Au repos | 0,05 % d'un cœur | 33 Mo |
-| Pendant la lecture | 8 % d'un cœur | 34 Mo |
+| Son + micro à 124 kbit/s par oreille | 10 % d'un cœur | 49 Mo |
 
 Les écouteurs sont prêts 5 s après leur sortie du boîtier.
 
@@ -86,6 +89,21 @@ Il rend la puce au pilote Intel.
 - **IRK et adresse statique.** Si Bumble connaît l'IRK d'un appareil, il cherche une adresse privée
   avant chaque connexion. Une souris à adresse statique n'est alors jamais trouvée : ne pas lui donner
   d'IRK. `JsonKeyStore.update` fusionne avec l'ancienne entrée : l'effacer d'abord.
+- **Horloge du casque virtuel.** Rendre chaque lot isochrone « maintenant + sa durée » cumule les
+  retards : Windows fournissait le son 3 % trop lentement, d'où des micro-coupures. Il faut une
+  horloge continue (1 ms par paquet depuis le début du flux). Côté radio, une réserve de 40 ms et un
+  rattrapage d'un échantillon à la fois, piloté par le point bas de chaque seconde.
+- **Souris et son sur la même radio.** Une souris à 7,5 ms percute sans cesse le son à 10 ms :
+  la souris rame et la puce refuse d'ouvrir son + micro (0x3E). On cale la souris sur 10 ms, et
+  toute demande d'intervalle sur un multiple de 10 ms, mais seulement s'il est dans la plage
+  demandée : les écouteurs raccrochent toutes les 30 s si on leur impose autre chose.
+- **Appairage classique en double.** Si les écouteurs sont aussi appairés en Bluetooth classique,
+  l'un part en classique et l'autre en LE Audio : son d'un seul côté, réduction de bruit cassée.
+- **Rattrapage de vitesse.** Retirer un échantillon brut à chaque bloc fait grésiller : on étire le
+  bloc par interpolation, avec une marge pour ne pas corriger en permanence.
+- **Gauche et droite ensemble.** Les deux trames d'un même intervalle sont écrites l'une après
+  l'autre, une fois qu'il y a de la place pour les deux, sinon une oreille peut prendre 10 ms de
+  retard.
 - **Boucle qui ne rend pas la main.** Une coroutine qui boucle sans jamais suspendre fige toute la
   pile, souris comprise. Une sentinelle (fil à part) note la pile et quitte après 8 s figées ; le
   lanceur relance.

@@ -72,7 +72,7 @@ class Multiplexeur:
         self.a_remettre = False                  # creation de Windows annulee pour la notre, a remettre ensuite
         self.stats = collections.Counter()
         t = os.environ.get("LEA_TRACE")                 # journal complet des echanges, pour le diagnostic
-        self.trace = open(t, "w", encoding="ascii") if t else None
+        self.trace = open(t, "w", encoding="ascii", buffering=1) if t else None
         self.t0 = time.monotonic(); self.trace_adr = None    # adresse visee par la derniere creation de Windows
 
     def tracer(self, sens, pkt):
@@ -90,8 +90,22 @@ class Multiplexeur:
         op = struct.unpack_from("<H", pkt, 1)[0]
         if op == OP_LE_CHIFFRER and len(pkt) >= 6:     # les cles arrivent parfois (autre tuyau USB) avant l'evenement
             self.chiffrement.setdefault(struct.unpack_from("<H", pkt, 4)[0] & 0x0FFF, [])
-        self.en_vol = (hote, op, rappel, time.monotonic())
+        vol = self.en_vol = (hote, op, rappel, time.monotonic())
+        try: asyncio.get_running_loop().call_later(3, self._expirer, vol)
+        except RuntimeError: pass
         self.puce.on_packet(pkt)
+
+    def _expirer(self, vol):
+        """Commande restee 3 s sans reponse : on l'abandonne (erreur rendue a qui l'a envoyee), sinon plus rien ne passe."""
+        if self.en_vol is not vol: return
+        hote, op, rappel, _ = vol
+        log.warning("commande %#06x de %s sans reponse de la puce : abandonnee", op, hote or "aiguilleur")
+        self.stats["commandes_perdues"] += 1
+        self.en_vol = None
+        rep = bytes([EVT, 0x0E, 4, 1]) + struct.pack("<H", op) + b"\x1f"
+        if rappel: rappel(rep)
+        elif isinstance(hote, Hote): hote.livrer(rep)
+        self._pousser()
 
     def commande_interne_mux(self, pkt, rappel=None, devant=False):
         """Commande lancee par l'aiguilleur lui-meme ; reponse donnee au rappel, jamais a un hote."""
@@ -238,6 +252,10 @@ class Multiplexeur:
                 for a in self.chiffrement.pop(h):
                     if code != 0x05: self.depuis_puce(a)
             return
+        if code == 0x10:                                          # erreur materielle : la puce doit etre rechargee
+            log.error("erreur materielle de la puce (%#x) : redemarrage du programme", p[0] if p else 0)
+            for h in logging.getLogger().handlers: h.flush()
+            os._exit(4)
         if code in (0x10, 0x1A):                                  # erreur materielle / debordement : a tous
             self.windows.livrer(pkt); self.interne.livrer(pkt); return
         self.windows.livrer(pkt)                                  # tout le reste (classique) : Windows

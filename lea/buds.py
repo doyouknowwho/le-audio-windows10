@@ -1,6 +1,6 @@
 ﻿# Les Buds en LE Audio : connexion, preparation, flux son + micro, et pont avec le casque USB virtuel.
 import asyncio
-import logging, os, struct, time
+import collections, logging, os, struct, time
 from bumble import gatt
 from array import array
 from bumble import hci
@@ -13,17 +13,38 @@ import lc3
 log = logging.getLogger("lea.buds")
 FREQS = [(48000, SSF.FREQ_48000, 0x08), (32000, SSF.FREQ_32000, 0x06), (24000, SSF.FREQ_24000, 0x05), (16000, SSF.FREQ_16000, 0x03)]
 OCTETS = {48000: 100, 32000: 80, 24000: 60, 16000: 40}
+OCTETS_MAX = 155                              # LC3 48_6 : la meilleure qualite standard du LE Audio
+# Debits essayes (octets par trame de 10 ms, contexte conversation : son + micro sans coupure).
+# Si la radio sature (Wi-Fi charge sur la meme antenne, souris...), on descend d'un cran ;
+# apres 30 min sans souci, on retente le cran au-dessus.
+REGLAGES = [(155, 0x0008), (155, 0x0002), (120, 0x0008), (120, 0x0002), (100, 0x0002)]   # jeu d'abord : pas de traitement d'appel sur la musique
+NOMS_CONTEXTE = {0x0002: "conversation", 0x0008: "jeu", 0x0004: "media"}
+REGLAGE = [0]
+T_BAISSE = [0.0]
+
+def baisser_reglage():
+    if REGLAGE[0] + 1 < len(REGLAGES): REGLAGE[0] += 1
+    T_BAISSE[0] = time.monotonic()
+
+from bumble.device import ConnectionParametersPreferences as _CPP
+PARAMS_BUDS = {hci.Phy.LE_1M: _CPP(connection_interval_min=30, connection_interval_max=30, max_latency=0, supervision_timeout=4000)}   # multiple des 10 ms du son
 ETATS = {0: "repos", 1: "codec", 2: "qos", 3: "activation", 4: "flux", 5: "desactivation", 6: "liberation"}
 SON_HZ, MIC_HZ = 48000, 32000                 # formats du casque USB virtuel
+MIC_RADIO_HZ = 16000                          # micro sur la radio : qualite voix standard, deux fois moins de place que 32 kHz
 BLOC = SON_HZ // 100 * 4                      # 10 ms de son stereo 16 bits
+CIBLE = 4 * BLOC                              # reserve visee : 40 ms (absorbe les envois par paquets de Windows)
+AVANCE = 3                                    # SDU d'avance par ecouteur dans la puce (8 tampons ISO sur l'AX210)
 CIG = 1
 
 
-def choisir(caps, plafond):
+def choisir(pacs, plafond, haute_qualite=False):
+    """Meilleure frequence <= plafond ; en haute qualite, le plus gros debit accepte (jusqu'a 155 octets = 124 kbit/s, LC3 48_6)."""
     for hz, drapeau, code in FREQS:
-        if hz <= plafond and drapeau in caps.supported_sampling_frequencies:
-            o = min(max(OCTETS[hz], caps.min_octets_per_codec_frame), caps.max_octets_per_codec_frame)
-            return hz, code, o
+        caps = [p.codec_specific_capabilities for p in pacs if drapeau in p.codec_specific_capabilities.supported_sampling_frequencies]
+        if hz <= plafond and caps:
+            mini, maxi = min(c.min_octets_per_codec_frame for c in caps), max(c.max_octets_per_codec_frame for c in caps)
+            voulu = OCTETS_MAX if haute_qualite else OCTETS[hz]
+            return hz, code, min(max(voulu, mini), maxi)
     return None
 
 
@@ -35,7 +56,22 @@ def reechantillonner(pcm, src, dst):
     if src == dst: return pcm
     a = array("h"); a.frombytes(pcm); n = len(a); m = n * dst // src
     if not n: return b""
+    if dst == 2 * src:                                           # micro 16 -> 32 kHz : interpolation lineaire
+        b = array("h", bytes(4 * n)); b[0::2] = a
+        b[1::2] = array("h", ((a[i] + a[min(i + 1, n - 1)]) >> 1 for i in range(n)))
+        return b.tobytes()
     return array("h", (a[min(n - 1, i * src // dst)] for i in range(m))).tobytes()
+
+
+def etirer(pcm):
+    """Ramene un bloc stereo de 479 ou 481 echantillons a 480 par interpolation : rattrapage inaudible."""
+    a = array("h"); a.frombytes(pcm); m = len(a) // 2; k = BLOC // 4
+    out = array("h", bytes(BLOC)); r = (m - 1) / (k - 1)
+    for j in range(k):
+        x = j * r; i = int(x); f = x - i; i2 = min(i + 1, m - 1)
+        out[2 * j] = int(a[2 * i] + (a[2 * i2] - a[2 * i]) * f)
+        out[2 * j + 1] = int(a[2 * i + 1] + (a[2 * i2 + 1] - a[2 * i + 1]) * f)
+    return out.tobytes()
 
 
 def annonce_le_audio(d):
@@ -54,6 +90,7 @@ def annonce_le_audio(d):
 class Ecouteur:
     def __init__(self, c):
         self.c, self.etats, self.attente, self.cfg = c, {}, {}, {}
+        self.oct_min, self.oct_max = 0, 155
         self.sink = self.source = None            # (ase_id, hz, code, octets)
         self.nom = str(c.peer_address)
 
@@ -104,10 +141,12 @@ class Ecouteur:
         for ch in self.ascs.sink_ase + self.ascs.source_ase:
             await ch.subscribe(self.notif_ase); self.notif_ase(await ch.read_value())
         if sink_pac and self.ascs.sink_ase:
-            ch = choisir(sink_pac[0].codec_specific_capabilities, SON_HZ)
+            ch = choisir(sink_pac, SON_HZ, haute_qualite=True)
+            self.oct_min = min(p.codec_specific_capabilities.min_octets_per_codec_frame for p in sink_pac)
+            self.oct_max = max(p.codec_specific_capabilities.max_octets_per_codec_frame for p in sink_pac)
             if ch: self.sink = (bytes(await self.ascs.sink_ase[0].read_value())[0],) + ch
         if source_pac and self.ascs.source_ase:
-            ch = choisir(source_pac[0].codec_specific_capabilities, MIC_HZ)
+            ch = choisir(source_pac, MIC_RADIO_HZ)
             if ch: self.source = (bytes(await self.ascs.source_ase[0].read_value())[0],) + ch
         # voie : 0 gauche, 1 droite, 2 les deux (melange)
         self.voie = 0 if self.alloc_son & 0x01 and not self.alloc_son & 0x02 else 1 if self.alloc_son & 0x02 and not self.alloc_son & 0x01 else 2
@@ -128,12 +167,17 @@ class Pont:
         self.liens, self.pompe_tache, self.flux_ecs = [], None, []
         self.perte = asyncio.Event()
         self.stats = {"blocs_son": 0, "manques_son": 0, "trames_micro": 0, "micro_lu": 0, "micro_vide": 0, "crete_micro": 0}
+        self.qualite = collections.Counter()
 
     # ------------------------------------------------------------ cote Windows (casque USB virtuel)
     def son_recu(self, pcm):
         if not self.en_flux: return
+        t = time.perf_counter(); q = self.qualite
+        if q["t_arr"]: q["ecart_max"] = max(q["ecart_max"], int((t - q["t_arr"]) * 1000))
+        q["recu"] += len(pcm); q["t_arr"] = t; q["lot_max"] = max(q["lot_max"], len(pcm) // (BLOC // 10))
         self.son += pcm
-        if len(self.son) > BLOC * 8: del self.son[:len(self.son) - BLOC * 3]
+        if len(self.son) > BLOC * 30:                            # securite seulement (300 ms) : jamais en marche normale
+            del self.son[:len(self.son) - CIBLE]; self.qualite["coupes"] += 1
 
     def lire_micro(self, k):
         if not self.mic_pret:
@@ -175,12 +219,20 @@ class Pont:
             async with self.verrou_creation:            # une creation a la fois ; la preparation, elle, se fait en parallele
                 await self.mux.avant_creation_interne()
                 try:
-                    c = await asyncio.wait_for(self.dev.connect(adr, timeout=12), 20)   # Bumble annule lui-meme proprement a 12 s
+                    c = await asyncio.wait_for(self.dev.connect(adr, timeout=5), 10)    # vues il y a un instant : 5 s suffisent (la souris attend son tour)
                 finally:
                     self.mux.fin_creation_interne()
             e = Ecouteur(c)
-            c.on("disconnection", lambda raison, e=e: self._perdu(e, raison))
-            await asyncio.wait_for(e.preparer(), 60)
+            coupe = asyncio.get_running_loop().create_future()
+            def perdu(raison, e=e):
+                if not coupe.done(): coupe.set_result(raison)
+                self._perdu(e, raison)
+            c.on("disconnection", perdu)
+            prep = asyncio.ensure_future(e.preparer())
+            fini, _ = await asyncio.wait({prep, coupe}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if prep not in fini:                         # raccroche pendant la mise en route : on n'attend pas pour rien
+                prep.cancel(); raise RuntimeError("perdue pendant la mise en route" if coupe.done() else "mise en route trop longue")
+            prep.result()
             if c.handle is None or not e.sink: raise RuntimeError("ecouteur inutilisable")
             self.ecs.append(e); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
             self.sur_presence(True); self.reveil.set()
@@ -226,10 +278,42 @@ class Pont:
                 if self.voulu and self.ecs and not self.en_flux:
                     await self.demarrer()
             except Exception as x:
-                log.exception("flux : %s", x)
+                log.info("flux impossible : %s %s", type(x).__name__, x)
+                if isinstance(x, hci.HCI_Error):
+                    baisser_reglage(); log.info("reglage suivant : %d kbit/s, %s", REGLAGES[REGLAGE[0]][0] * 8 // 10, NOMS_CONTEXTE[REGLAGES[REGLAGE[0]][1]])
                 try: await self.arreter()
                 except Exception: pass
-                await asyncio.sleep(2); self.reveil.set()
+                await self.liberer()                             # ASE remis a zero, sinon tout redemarrage echoue
+                await asyncio.sleep(1); self.reveil.set()
+
+    async def _saturee(self):
+        baisser_reglage()
+        log.info("radio saturee : on passe a %d kbit/s, %s", REGLAGES[REGLAGE[0]][0] * 8 // 10, NOMS_CONTEXTE[REGLAGES[REGLAGE[0]][1]])
+        try: await self.arreter()
+        except Exception: pass
+        await self.liberer(); self.reveil.set()
+
+    async def _fermer_liens(self):
+        """Ferme tout lien radio du groupe encore ouvert, puis le groupe : sinon la puce refuse le suivant."""
+        for h in getattr(self, "poignees", None) or []:
+            try: await asyncio.wait_for(self.dev.send_command(hci.HCI_Disconnect_Command(connection_handle=h, reason=0x13)), 2)
+            except Exception: pass
+        try: await asyncio.wait_for(self.dev.send_command(hci.HCI_LE_Remove_CIG_Command(cig_id=CIG)), 2)
+        except Exception: pass
+        self.poignees = []
+
+    async def liberer(self):
+        for e in self.ecs:
+            ase = [a for a in (e.sink, e.source) if a and e.etats.get(a[0]) not in (None, 0, 1)]
+            if not ase: continue
+            try:
+                await e.cp(bytes([0x08, len(ase)] + [a[0] for a in ase]))
+                for a in ase:
+                    for _ in range(30):
+                        if e.etats.get(a[0]) in (0, 1): break
+                        await asyncio.sleep(0.1)
+            except Exception as x: log.info("%s : liberation %s", e.nom, type(x).__name__)
+        await self._fermer_liens()
 
     async def _attendre_voulu(self):
         while not self.voulu: await asyncio.sleep(0.2)
@@ -240,6 +324,10 @@ class Pont:
         t0 = time.perf_counter()
         ecs = sorted([e for e in self.ecs if e.sink], key=lambda e: e.voie)
         micro = next((e for e in ecs if e.source), None)
+        if REGLAGE[0] and time.monotonic() - T_BAISSE[0] > 1800:     # 30 min sans souci : on retente plus haut
+            REGLAGE[0] -= 1; T_BAISSE[0] = time.monotonic()
+        octets, contexte = REGLAGES[REGLAGE[0]]
+        for e in ecs: e.sink = e.sink[:3] + (max(min(octets, e.oct_max), e.oct_min),)
         self.flux_ecs = list(ecs)
         try: await self.dev.send_command(hci.HCI_LE_Remove_CIG_Command(cig_id=CIG))
         except Exception: pass
@@ -256,7 +344,8 @@ class Pont:
         cis = [CigParameters.CisParameters(cis_id=n, max_sdu_c_to_p=e.sink[3], max_sdu_p_to_c=e.source[3] if e is micro else 0,
                                            rtn_c_to_p=e.pref(e.sink[0], "rtn", 2), rtn_p_to_c=e.pref(e.source[0], "rtn", 2) if e is micro else 0)
                for n, e in enumerate(ecs)]
-        poignees = await self.dev.setup_cig(CigParameters(cig_id=CIG, cis_parameters=cis, sdu_interval_c_to_p=10000, sdu_interval_p_to_c=10000,
+        await self._fermer_liens()
+        poignees = self.poignees = await self.dev.setup_cig(CigParameters(cig_id=CIG, cis_parameters=cis, sdu_interval_c_to_p=10000, sdu_interval_p_to_c=10000,
                                                           max_transport_latency_c_to_p=lat, max_transport_latency_p_to_c=lat))
         # 3. QoS puis activation (contexte conversation : son et micro en meme temps, sans coupure)
         for n, e in enumerate(ecs):
@@ -268,7 +357,7 @@ class Pont:
                        bytes([e.pref(aid, "rtn", 2)]) + struct.pack("<H", lat) + pd.to_bytes(3, "little")
             await e.cp(pdu)
             for aid, *_ in ops: await e.attendre(aid, 2)
-        meta = bytes([3, 0x02, 0x02, 0x00])
+        meta = bytes([3, 0x02]) + struct.pack("<H", contexte)
         for e in ecs:
             ops = [e.sink] + ([e.source] if e is micro else [])
             pdu = bytes([0x03, len(ops)])
@@ -277,6 +366,9 @@ class Pont:
             for aid, *_ in ops: await e.attendre(aid, 3)
         # 4. liens radio
         self.liens = await self.dev.create_cis([(h, e.c) for h, e in zip(poignees, ecs)])
+        for l in self.liens:
+            log.info("lien %s : intervalle %.2f ms, bn %d, ft %d, nse %d, latence %d us, pdu %d, phy %s", l.handle, l.iso_interval,
+                     l.bn_c_to_p, l.ft_c_to_p, l.nse, l.transport_latency_c_to_p, l.max_pdu_c_to_p, l.phy_c_to_p)
         sorties = []
         for lien, e in zip(self.liens, ecs):
             await lien.setup_data_path(direction=lien.Direction.HOST_TO_CONTROLLER)
@@ -294,7 +386,7 @@ class Pont:
                     if len(self.mic) > 12800: del self.mic[:len(self.mic) - 2560]
                 lien.sink = recu
                 await e.cp(bytes([0x04, 1, e.source[0]]))
-            sorties.append((IsoPacketStream(lien, 2), e, lc3.Encoder(10000, e.sink[1], libpath=self.lc3dll)))
+            sorties.append((IsoPacketStream(lien, AVANCE), e, lc3.Encoder(10000, e.sink[1], libpath=self.lc3dll)))
         for e in ecs:
             await e.attendre(e.sink[0], 4)
             if e is micro: await e.attendre(e.source[0], 4)
@@ -302,20 +394,84 @@ class Pont:
         self.en_flux = True
         self.pompe_tache = asyncio.create_task(self.pompe(sorties)); self.t_flux = time.perf_counter()
         self.n0 = self.stats["blocs_son"] + self.stats["manques_son"]
-        log.info("flux demarre en %.2f s : %d ecouteur(s), micro %s", time.perf_counter() - t0, len(ecs), micro.nom if micro else "aucun")
+        log.info("flux demarre en %.2f s : %d ecouteur(s), micro %s, son %d kbit/s par oreille, contexte %s", time.perf_counter() - t0, len(ecs),
+                 micro.nom if micro else "aucun", max(e.sink[3] for e in ecs) * 8 // 10, NOMS_CONTEXTE[contexte])
 
     async def pompe(self, sorties):
+        """Un bloc de 10 ms par intervalle radio, au rythme de la puce (accuses de paquets).
+        Reserve de CIBLE avant de jouer ; l'ecart d'horloge Windows/puce est rattrape d'un echantillon a la fois."""
+        joue, t_bilan = False, time.monotonic()
+        q = self.qualite; q.clear(); q["niv_min"] = 10 ** 9
+        async def sonde():                                       # retard de la boucle asyncio (seulement pendant le flux)
+            avant, t_radio = {}, time.monotonic()
+            dernier, t_avance = -1, time.monotonic()
+            while True:
+                t = time.perf_counter(); await asyncio.sleep(0.05)
+                r = int((time.perf_counter() - t - 0.05) * 1000); q["boucle_max"] = max(q["boucle_max"], r)
+                if q["iter"] != dernier: dernier, t_avance = q["iter"], time.monotonic()
+                elif time.monotonic() - t_avance > 2 and self.en_flux:   # la radio n'avance plus : debit trop haut
+                    asyncio.get_running_loop().create_task(self._saturee()); return
+                if time.monotonic() - t_radio < 30: continue
+                t_radio = time.monotonic()
+                for stream, e, _ in sorties:                     # pertes radio par ecouteur (LE Read ISO Link Quality)
+                    try:
+                        ev = await self.mux.commande(0x2075, struct.pack("<H", stream.iso_link.handle))
+                        if ev[6] != 0: continue
+                        v = struct.unpack_from("<7I", ev, 9); d = [x - y for x, y in zip(v, avant.get(e.nom, v))]; avant[e.nom] = v
+                        if d[0] or d[1] or d[5]: log.info("radio %s : non acquittes %d, jetes %d, au dernier essai %d, retransmis %d, crc %d, micro non recus %d",
+                                 "gauche" if e.voie == 0 else "droite" if e.voie == 1 else e.nom, d[0], d[1], d[2], d[3], d[4], d[5])
+                    except Exception as x:
+                        log.info("qualite radio illisible : %s %s", type(x).__name__, x)
+        ts = asyncio.create_task(sonde())
+        try: await self._pomper(sorties, q, joue, t_bilan)
+        finally: ts.cancel()
+
+    async def _pomper(self, sorties, q, joue, t_bilan):
         while True:
-            if len(self.son) >= BLOC:
-                d = bytes(self.son[:BLOC]); del self.son[:BLOC]; self.stats["blocs_son"] += 1
+            n = len(self.son)
+            if not joue and n >= CIBLE:
+                joue = True; plancher, compte, sens = 10 ** 9, 0, 0
+                if n > 2 * CIBLE: del self.son[:n - CIBLE]; n = CIBLE   # surplus du depart : on joue au plus tot
+            if joue:                                             # le point bas de chaque seconde pilote la correction
+                plancher = min(plancher, n); compte += 1
+                if compte == 100:
+                    if plancher > CIBLE + 3 * BLOC:              # gros surplus (Windows a livre d'un coup) : on le coupe une fois
+                        del self.son[:plancher - CIBLE]; n = len(self.son); q["retire"] += 1; sens = 0
+                    else:                                        # derive lente : correction douce, avec marge pour ne pas osciller
+                        sens = -1 if plancher > CIBLE + BLOC else 1 if plancher < BLOC // 2 else 0
+                    plancher, compte = 10 ** 9, 0
+            if joue and n >= BLOC:
+                if sens < 0 and n > BLOC + 4:                    # Windows va un peu plus vite : un echantillon en moins
+                    d = etirer(bytes(self.son[:BLOC + 4])); del self.son[:BLOC + 4]; q["retire"] += 1
+                elif sens > 0:                                   # un peu plus lent : un echantillon double
+                    d = etirer(bytes(self.son[:BLOC - 4])); del self.son[:BLOC - 4]; q["ajoute"] += 1
+                else:
+                    d = bytes(self.son[:BLOC]); del self.son[:BLOC]
+                self.stats["blocs_son"] += 1
+                q["niv_min"] = min(q["niv_min"], n); q["niv_max"] = max(q["niv_max"], n)
             else:
+                if joue: q["trous"] += 1; joue = False            # reserve vide : on se tait et on la reconstitue
                 d = bytes(BLOC); self.stats["manques_son"] += 1
             st = array("h"); st.frombytes(d)
+            sdus = []
             for stream, e, enc in sorties:
                 if e.voie in (0, 1): ch = st[e.voie::2]
                 else: g, r = st[0::2], st[1::2]; ch = array("h", ((a + b) >> 1 for a, b in zip(g, r)))
-                pcm = reechantillonner(ch.tobytes(), SON_HZ, e.sink[1])
-                await stream.write(enc.encode(pcm, e.sink[3], bit_depth=16))
+                sdus.append(enc.encode(reechantillonner(ch.tobytes(), SON_HZ, e.sink[1]), e.sink[3], bit_depth=16))
+            q["iter"] += 1
+            t_att = time.perf_counter()
+            for stream, _, _ in sorties: await stream._semaphore.acquire()     # place pour tous d'abord...
+            att = int((time.perf_counter() - t_att) * 1000); q["attente_max"] = max(q["attente_max"], att)
+            if att > 25: q["attentes_longues"] += 1
+            for (stream, _, _), sdu in zip(sorties, sdus):                      # ...puis gauche et droite ensemble
+                stream.iso_link.write(sdu); stream._thresholds.append(stream.data_packet_queue.queued)
+            if time.monotonic() - t_bilan > 30:
+                if q["trous"] or q["coupes"] or q["iter"] < 2900:       # rien a dire quand tout va bien (100 blocs/s)
+                    dec = ""
+                    log.info("son : trous %d, coupes %d, rattrapages +%d/-%d, reserve %d a %d ms, arrivees : ecart max %d ms, lot max %d ms, attente puce max %d ms (%d > 25 ms), retard boucle max %d ms, recu %.1f s / envoye %.1f s en %.1f s%s",
+                             q["trous"], q["coupes"], q["ajoute"], q["retire"], (q["niv_min"] if q["niv_max"] else 0) // (BLOC // 10),
+                             q["niv_max"] // (BLOC // 10), q["ecart_max"], q["lot_max"], q["attente_max"], q["attentes_longues"], q["boucle_max"], q["recu"] / (BLOC * 100), q["iter"] / 100, time.monotonic() - t_bilan, dec)
+                t_arr = q["t_arr"]; q.clear(); q["niv_min"] = 10 ** 9; q["t_arr"] = t_arr; t_bilan = time.monotonic()
 
     async def arreter(self):
         if not self.en_flux and not self.liens: return
