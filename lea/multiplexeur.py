@@ -33,6 +33,17 @@ LE_POIGNEE = {0x01: 2, 0x0A: 2, 0x03: 2, 0x04: 2, 0x05: 1, 0x06: 1, 0x07: 1, 0x0
 EVT_POIGNEE = {0x03: 1, 0x05: 1, 0x06: 1, 0x08: 1, 0x0B: 1, 0x0C: 1, 0x0D: 1, 0x11: 0, 0x14: 1, 0x1B: 0,
                0x1C: 1, 0x1D: 1, 0x23: 1, 0x2C: 1, 0x2D: 1, 0x2E: 1, 0x30: 1, 0x38: 0, 0x39: 0, 0x57: 0, 0x59: 1}
 ADV_REPORTS = {0x02, 0x0D, 0x0B}
+# Evenements classiques reperes par l'adresse du pair (demande de connexion, appairage...) : position de l'adresse
+EVT_ADRESSE = {0x04: 0, 0x03: 3, 0x07: 1, 0x12: 1, 0x16: 0, 0x17: 0, 0x18: 0, 0x31: 0, 0x32: 0, 0x33: 0,
+               0x34: 0, 0x36: 1, 0x3D: 0}
+# Ecoute des appels classiques entrelacee (deux fenetres d'affilee, frequences complementaires) : les Buds
+# qui appellent le PC pour ouvrir le lien de commande sont entendues des le premier passage. Cadence de
+# Windows gardee (1,28 s) : une ecoute toutes les 160 ms, essayee le 20/12, empechait l'autre ecouteur
+# de se connecter en LE.
+OP_PAGE_SCAN_ACTIVITE, OP_PAGE_SCAN_TYPE = 0x0C1C, 0x0C47
+PAGE_SCAN_RAPIDE = {OP_PAGE_SCAN_TYPE: b"\x01"}
+OP_READ_BUFFER = 0x1005
+PART_ACL_INTERNE = 2                             # tampons classiques laisses a notre pile (lien de commande des Buds)
 
 
 def cc(opcode, params=b"\x00", credits=1):
@@ -68,6 +79,7 @@ class Multiplexeur:
         self.balayage_interne = False            # vrai si c'est nous qui avons allume le balayage
         self.masquer = lambda donnees: False     # filtre : annonces a cacher a Windows (les Buds)
         self.reserves = set()                    # adresses LE (ordre HCI) tenues par notre pile : souris relayee
+        self.classiques = set()                  # adresses BR/EDR (ordre HCI) tenues par notre pile : lien de commande des Buds
         self.creation_cachee = None              # creation de Windows vers une adresse reservee : jamais envoyee
         self.a_remettre = False                  # creation de Windows annulee pour la notre, a remettre ensuite
         self.stats = collections.Counter()
@@ -137,6 +149,8 @@ class Multiplexeur:
             log.info("commande Intel %#06x de Windows simulee", op); return hote.livrer(cc(op))
         if hote is self.interne and op in FAUX_POUR_INTERNE:
             return hote.livrer(cc(op))
+        if hote is self.windows and op in PAGE_SCAN_RAPIDE:
+            pkt = bytes(pkt[:4]) + PAGE_SCAN_RAPIDE[op]; p = pkt[4:]   # les Buds rouvrent plus vite le lien de commande
         if op in (OP_EVENT_MASK, OP_EVENT_MASK_P2, OP_LE_EVENT_MASK):
             v = int.from_bytes(p[:8], "little")
             if op == OP_EVENT_MASK: hote.masque = v
@@ -239,6 +253,10 @@ class Multiplexeur:
             return
         if code == 0x3E:
             return self._evenement_le(pkt, p[0], p)
+        off = EVT_ADRESSE.get(code)
+        if off is not None and self.classiques and bytes(p[off:off + 6]) in self.classiques:
+            if code == 0x03 and p[0] == 0: self.proprio[struct.unpack_from("<H", p, 1)[0] & 0x0FFF] = self.interne
+            return self.interne.livrer(pkt)
         if code in EVT_POIGNEE:
             off = EVT_POIGNEE[code]; h = struct.unpack_from("<H", p, off)[0] & 0x0FFF
             pr = self.proprio.get(h, self.windows)
@@ -293,6 +311,10 @@ class Multiplexeur:
             self.creation_le = None
         if op == OP_LE_CREATE_CANCEL and hote is self.windows:
             self.creation_windows = None
+        if op == OP_READ_BUFFER and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0 and len(pkt) >= 14:
+            b = bytearray(pkt); n = struct.unpack_from("<H", b, 10)[0]   # tampons ACL classiques partages
+            n = min(n, PART_ACL_INTERNE) if hote is self.interne else max(1, n - PART_ACL_INTERNE)
+            struct.pack_into("<H", b, 10, n); pkt = bytes(b)
         if op == OP_LE_READ_BUFFER and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0:
             b = bytearray(pkt); b[9] = min(b[9], hote.part_le_acl) if b[9] else 0; pkt = bytes(b)
         if op == OP_LE_READ_BUFFER_V2 and pkt[1] == 0x0E and isinstance(hote, Hote) and statut == 0:
@@ -364,7 +386,7 @@ class Multiplexeur:
         try:
             if self.windows.balaye: await self.commande(OP_LE_SCAN_ENABLE, bytes(6))
             if self.balayage_interne:
-                await self.commande(OP_LE_SCAN_PARAMS, bytes([0, 0, 1, 1]) + struct.pack("<HH", 0x60, 0x30))
+                await self.commande(OP_LE_SCAN_PARAMS, bytes([0, 0, 1, 1]) + struct.pack("<HH", 0x60, 0x30))   # moitie du temps : l'autre moitie laisse la puce repondre aux appels classiques des Buds
             if self.balayage_interne:
                 e = await self.commande(OP_LE_SCAN_ENABLE, b"\x01\x01" + bytes(4))
                 if len(e) > 6 and e[6]: log.info("recherche refusee par la puce : %#x", e[6])

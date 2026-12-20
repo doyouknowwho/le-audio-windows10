@@ -43,9 +43,13 @@ codec LC3) règle ça, mais Microsoft ne le propose que sur Windows 11.
 - **Reconnexion rapide.** La recherche s'arrête dès que l'écouteur manquant est vu. Le flux audio
   libère la radio pendant une connexion, et la souris cède sa tentative aux écouteurs. La mise en
   place se fait à 10 ms d'intervalle (environ 0,9 s), puis les écouteurs renégocient le leur.
-  Mesuré : environ 1 s entre « vu » et « connecté », et 2 à 3 s de la sortie de boîte au son.
-- **`lea/commandes.py` offre un service de commande média standard (GMCS)**, relié à une
-  télécommande USB virtuelle (lecture, pause, pistes).
+  Mesuré : environ 1 s entre « vu » et « connecté », et 6 à 7 s de la sortie de boîte au son dans les deux oreilles (chronométré à la main).
+- **`lea/classique.py` récupère les gestes de la tige.** Même en LE Audio, l'écouteur principal
+  ouvre un lien Bluetooth classique et y envoie chaque pincement en commande AVRCP (lecture/pause,
+  suivant, précédent). Notre pile sert ce lien (annuaire SDP, A2DP muet, AVRCP) et renvoie les gestes
+  vers une télécommande USB virtuelle (`lea/commandes.py`). Seul un lien ouvert par les Buds
+  transmet les gestes ; elles le rouvrent d'elles-mêmes à la sortie de boîte s'il existait quand
+  elles ont été rangées.
 - **Il est installé en tâche au démarrage** (compte SYSTEM, `installation/`). S'il plante trois fois
   en dix minutes, la puce est rendue au pilote Intel : on ne reste jamais sans Bluetooth.
 
@@ -134,10 +138,10 @@ Il rend la puce au pilote Intel.
 ## Limites
 
 - Testé seulement avec des Galaxy Buds3 Pro et une AX210.
-- Les gestes de la tige ne remontent pas au PC. Les Buds3 Pro lisent le service de commande média
-  mais n'y écrivent jamais. Leur canal privé Samsung accepte la présentation du gestionnaire, puis
-  reste muet. Un appairage classique réduit à la télécommande (AVRCP) n'apporte rien et empêche un
-  écouteur de revenir en LE Audio.
+- Après un redémarrage du programme ou du PC, les gestes ne reviennent qu'à la deuxième sortie de
+  boîte : un lien de commande ouvert par le PC ne transmet pas les gestes (la puce refuse d'en céder
+  la direction aux Buds), il sert seulement à ce que les Buds le rouvrent elles-mêmes ensuite.
+- Le délai d'un geste (environ 1 s) vient des Buds, qui attendent un éventuel deuxième pincement.
 - Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs, logiciels
   propres aux souris (Logi Options+…) à travers le relais.
 

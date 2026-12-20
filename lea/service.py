@@ -130,7 +130,8 @@ async def principal(duree=None):
         source.set_packet_sink(Recepteur())
 
         ti = TransportInterne(mux)
-        cfg = DeviceConfiguration(name="LEA", address=hci.Address("F0:F1:F2:F3:F4:F5"), cis_enabled=True)
+        cfg = DeviceConfiguration(name="LEA", address=hci.Address("F0:F1:F2:F3:F4:F5"), cis_enabled=True,
+                                  classic_enabled=True)       # lien classique des Buds : leurs gestes (classique.py)
         f_irk = os.path.join(DONNEES, "identite.bin")          # cle d'identite propre a ce PC, gardee pour que les Buds nous reconnaissent
         if not os.path.exists(f_irk):
             with open(f_irk, "wb") as f: f.write(os.urandom(16))
@@ -142,8 +143,12 @@ async def principal(duree=None):
         dev.pairing_config_factory = lambda c: PairingConfig(sc=True, mitm=False, bonding=True, delegate=PairingDelegate(local_initiator_key_distribution=PairingDelegate.KeyDistribution.DISTRIBUTE_ENCRYPTION_KEY),
                                                           identity_address_type=PairingConfig.AddressType.RANDOM)   # pas l'adresse de Windows
         from lea.commandes import Telecommande, Service as ServiceMedia
+        from lea.classique import Liaison
         tele = Telecommande(); dev.add_service(ServiceMedia(tele))          # gestes de la tige -> touches multimedia
+        liaison = Liaison(dev, mux, tele, DONNEES)                          # ... qui arrivent par le lien classique
         await dev.power_on()
+        from lea.multiplexeur import PAGE_SCAN_RAPIDE
+        for op, v in PAGE_SCAN_RAPIDE.items(): await mux.commande(op, v)   # Windows peut les redonner : reecrites au passage
         log.info("pile LE Audio prete")
 
         srv = None
@@ -154,8 +159,11 @@ async def principal(duree=None):
             if not oui: asyncio.get_running_loop().call_later(3, lambda: pont.ecs or [srv.debrancher(b) for b in (b"1-2", tele.busid)])    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
         pont = Pont(dev, mux, os.path.join(ICI, "lc3", "lc3.dll"), presence)
         pont.verrou_creation.prioritaire, pont.verrou_creation.attente = asyncio.Event(), 0   # les Buds passent avant la souris
+        pont.sur_connexion = liaison.buds_connectee; liaison.pont = pont
         puce = PuceUSBIP(mux)
-        casque = CasqueUSBIP("Buds3 Pro", pont.son_recu, pont.lire_micro, pont.etat_windows)
+        def etat_windows(son, mic):
+            pont.etat_windows(son, mic); liaison.lecture(son)        # les Buds savent si ca joue (lecture/pause)
+        casque = CasqueUSBIP("Buds3 Pro", pont.son_recu, pont.lire_micro, etat_windows)
         srv = Serveur([puce, casque, tele]); await srv.demarrer()
         srv.brancher(b"1-1")
         log.info("Bluetooth rendu a Windows")

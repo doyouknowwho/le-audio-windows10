@@ -172,6 +172,10 @@ class Relais:
             except Exception as x:                           # pas reveillee : on recommence (le verrou laisse passer les Buds)
                 self.echecs = getattr(self, "echecs", 0) + 1
                 if self.echecs % 50 == 1: log.info("%s attendue (%s %s, essai %d)", self.nom, type(x).__name__, x, self.echecs)
+                if getattr(x, "error_code", None) == hci.HCI_COMMAND_DISALLOWED_ERROR:   # une creation oubliee tient la puce :
+                    try: await self.mux.commande(0x200E)    # on l'annule, sinon refus sans fin
+                    except Exception: pass
+                    await asyncio.sleep(0.5)
                 return
             finally:
                 bdev.DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL, bdev.DEVICE_DEFAULT_CONNECT_SCAN_WINDOW = av

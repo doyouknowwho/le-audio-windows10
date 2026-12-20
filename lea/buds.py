@@ -186,6 +186,7 @@ class Pont:
         self.perte = asyncio.Event()
         self.stats = {"blocs_son": 0, "manques_son": 0, "trames_micro": 0, "micro_lu": 0, "micro_vide": 0, "crete_micro": 0}
         self.qualite = collections.Counter()
+        self.sur_connexion = None; self.avant_connexion = None       # rappel(ident) : Buds prete en LE (lien classique des gestes)
 
     # ------------------------------------------------------------ cote Windows (casque USB virtuel)
     def son_recu(self, pcm):
@@ -219,13 +220,13 @@ class Pont:
             a = hci.Address(bytes(adr), adt)
             cles = res.resolving_keys if res else []
             ident = res.resolve(a) if cles and adt == 1 else None
-            if ident is not None:                                                 # nos Buds (cle connue), meme sans annoncer LE Audio
-                vus[str(ident)] = a; return
-            if not annonce_le_audio(d): return
-            n["le_audio"] += 1; autres.add(bytes(adr)[::-1].hex(":"))
-            if ident is None and cles and not res.can_resolve_to(a): return        # seulement nos Buds appairees
-            if not cles and rssi < -65: return                                     # premier appairage : Buds tout pres
+            if ident is None:                                                     # nos Buds (cle connue) : meme sans annoncer LE Audio
+                if not annonce_le_audio(d): return
+                n["le_audio"] += 1; autres.add(bytes(adr)[::-1].hex(":"))
+                if cles and not res.can_resolve_to(a): return                      # seulement nos Buds appairees
+                if not cles and rssi < -65: return                                 # premier appairage : Buds tout pres
             vus[str(ident or a)] = a
+            if len(set(vus) - deja) >= 2 - len(deja): trouve.set()                # tout ce qui manquait est la : on y va
             if str(ident or a) not in deja and not trouve.is_set() and not n.get("fin"):   # une Buds qui manquait :
                 n["fin"] = 1; asyncio.get_running_loop().call_later(0.3, trouve.set)       # encore 0,3 s pour l'autre, puis on y va
         await self.mux.balayer(annonce, duree, trouve)
@@ -244,6 +245,8 @@ class Pont:
                 if not self.en_flux: break
                 await asyncio.sleep(0.05)
         try:
+            if self.avant_connexion and not self.ecs:        # sortie de boite : la Buds principale appelle d'abord le PC
+                await self.avant_connexion()                 # (lien de commande) ; on lui en laisse le temps
             v = self.verrou_creation
             v.attente += 1; v.prioritaire.set()          # la souris (qui guette en boucle) nous cede la place aussitot
             try: await v.acquire()                       # une creation a la fois ; la preparation, elle, se fait en parallele
@@ -272,6 +275,7 @@ class Pont:
             if c.handle is None or not e.sink: raise RuntimeError("ecouteur inutilisable")
             self.ecs.append(e); self.t_connexion = time.monotonic(); log.info("connecte : %s (%d ecouteur(s))", ident, len(self.ecs))
             self.sur_presence(True); self.reveil.set()
+            if self.sur_connexion: self.sur_connexion(ident)
         except Exception as x:
             log.info("connexion %s impossible : %s %s", ident, type(x).__name__, x); self.rates[ident] = time.monotonic()
         finally:
