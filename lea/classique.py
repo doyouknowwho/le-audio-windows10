@@ -136,57 +136,28 @@ class Liaison:
     def en_le(self, ident):
         return any(c.transport == PhysicalTransport.LE and str(c.peer_address) == ident for c in self.dev.connections.values())
 
-    ATTENTE_MAX = 8.0                                           # le son n'attend jamais plus
-
-    def _sans_lien(self):
-        return not any(c.transport == PhysicalTransport.BR_EDR for c in self.dev.connections.values())
-
-    def _liberer(self):
-        pont = getattr(self, "pont", None)
-        if pont and "classique" in pont.libre: pont.libre.discard("classique"); pont.reveil.set()
-
     def buds_connectee(self, ident):
-        """Appele quand une Buds est prete en LE : ouvre le lien classique s'il manque.
+        """Appele quand une Buds est prete en LE. Le PC n'ouvre le lien classique qu'au tout premier appairage
+        (pour en creer la cle) ; ensuite ce sont toujours les Buds qui l'ouvrent.
 
-        Releve le 20/12 : une fois le son LE Audio lance, le lien de commande ne passe plus, et les Buds
-        ne l'ouvrent d'elles-memes que quand ca leur chante (0 a 30 s). Donc, a la premiere connexion,
-        le son attend que le PC les appelle, radio libre (1 a 1,5 s), 8 s au plus."""
-        pont = getattr(self, "pont", None)
-        if pont and not pont.en_flux and len(pont.ecs) <= 1 and "classique" not in pont.libre \
-                and any(v == "oui" for v in self.etat.values()) and self._sans_lien():
-            pont.libre.add("classique")
-            asyncio.get_running_loop().call_later(self.ATTENTE_MAX, self._liberer)
-        if not ident.endswith("/P") or self.etat.get(ident) == "non" or ident in self.en_cours: return
+        Releve le 20/12 : un lien ouvert par le PC ne transmet pas les gestes (la puce refuse d'en ceder la
+        direction aux Buds), et avec lui, a la mise en boite, un ecouteur gardait sa liaison son 20 a 70 s
+        (son d'un seul cote a la sortie suivante). Ouvert par les Buds, il transmet les gestes ; elles le
+        rouvrent des la sortie de boite s'il existait a la mise en boite, sinon d'elles-memes 20 a 35 s
+        apres la connexion (premiere sortie apres un redemarrage)."""
+        if not ident.endswith("/P") or self.etat.get(ident) in ("oui", "non") or ident in self.en_cours: return
         a = self.reserver(ident)
         asyncio.create_task(self._ouvrir(ident, a))
 
     async def _ouvrir(self, ident, a):
         self.en_cours.add(ident)
-        pont = getattr(self, "pont", None)
         try:
-            for _ in range(5):                                  # 0,5 s : les Buds appellent peut-etre elles-memes
-                await asyncio.sleep(0.1)
-                if self.dev.find_connection_by_bd_addr(a, transport=PhysicalTransport.BR_EDR): return
-            for _ in range(30):                                 # l'autre ecouteur finit sa connexion LE
-                if not (pont and pont.en_cours): break
-                await asyncio.sleep(0.1)
-            if self.en_le(ident) and (pont is None or not pont.en_flux):
-                if await self._essai(ident, a, attente=4) or self.etat.get(ident) == "non": return
-            self._liberer()
-            # Rate (programme redemarre : les Buds ne repondent pas tout de suite). On reessaie aux moments calmes
-            # (ni son, ni connexion LE) : meme sans gestes, ce lien fait que les Buds le rouvriront elles-memes
-            # a la prochaine sortie de boite.
-            for _ in range(4):
-                await asyncio.sleep(20)
-                for _ in range(600):                            # 5 min au plus a attendre un moment calme
-                    if not self.en_le(ident) or not self._sans_lien(): return
-                    if not (pont and (pont.en_flux or pont.en_cours)): break
-                    await asyncio.sleep(0.5)
-                else: return
+            for pause in (1, 5, 20):
+                await asyncio.sleep(pause)
+                if not self.en_le(ident) or self.dev.find_connection_by_bd_addr(a, transport=PhysicalTransport.BR_EDR): return
                 if await self._essai(ident, a) or self.etat.get(ident) == "non": return
         finally:
             self.en_cours.discard(ident)
-            self._liberer()
 
     async def _essai(self, ident, a, attente=6):
         """Une tentative ; vrai si le lien est pret (ou deja la)."""

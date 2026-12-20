@@ -183,6 +183,8 @@ class Pont:
         self.son, self.mic, self.mic_pret = bytearray(), bytearray(), False
         self.reveil = asyncio.Event()
         self.liens, self.pompe_tache, self.flux_ecs = [], None, []
+        self.chaud = False              # groupe de flux prepare pour les deux oreilles (ajout/retrait sans couper)
+        self.sorties, self.modifs, self.liens_voie = [], [], {}
         self.perte = asyncio.Event()
         self.stats = {"blocs_son": 0, "manques_son": 0, "trames_micro": 0, "micro_lu": 0, "micro_vide": 0, "crete_micro": 0}
         self.qualite = collections.Counter()
@@ -239,8 +241,11 @@ class Pont:
         rate = time.monotonic() - self.rates.get(ident, -1e9) < 60
         self.en_cours.add(ident); self.t_cours[ident] = time.monotonic()
         asyncio.get_running_loop().call_later(2.6, self.reveil.set)
-        if not rate:                                     # le son s'efface le temps de la connexion (radio libre : bien plus rapide) ;
-            self.libre.add(ident); self.reveil.set()     # pas si cette Buds vient d'echouer (sinon coupures a repetition)
+        # Radio libre (son coupe) le temps de la connexion : bien plus rapide. Mais si le son joue deja dans l'autre
+        # oreille, on ne le coupe jamais : l'ecouteur s'ajoutera a chaud (releve le 20/12 : couper apres un echec
+        # recent coupait le son pour rien, la connexion passe aussi pendant le son).
+        if not rate and not self.en_flux:
+            self.libre.add(ident); self.reveil.set()
             for _ in range(30):
                 if not self.en_flux: break
                 await asyncio.sleep(0.05)
@@ -323,6 +328,9 @@ class Pont:
         while True:
             await self.reveil.wait(); self.reveil.clear()
             try:
+                if self.en_flux and self.voulu and self.ecs and not self.libre and set(self.ecs) != set(self.flux_ecs) \
+                        and await self._a_chaud():
+                    continue
                 if self.en_flux and (not self.voulu or not self.ecs or set(self.ecs) != set(self.flux_ecs) or self.libre):
                     if self.voulu and self.ecs or not self.ecs:
                         await self.arreter()                     # un ecouteur a change (ou plus aucun) : on coupe, puis on relance si besoin
@@ -330,10 +338,8 @@ class Pont:
                         try: await asyncio.wait_for(self._attendre_voulu(), 4)   # petit delai avant de couper
                         except asyncio.TimeoutError: await self.arreter()
                         continue
-                arrive = any(time.monotonic() - self.t_cours.get(i, 0) < 2.5 for i in self.en_cours)
-                if self.voulu and self.ecs and not self.en_flux and not self.libre and not arrive:   # radio libre pendant une connexion ;
-                    # et si l'autre oreille arrive (moins de 2,5 s), on l'attend : un seul demarrage pour les deux
-                    await self.demarrer()
+                if self.voulu and self.ecs and not self.en_flux and not self.libre:   # radio libre pendant une connexion ;
+                    await self.demarrer()                        # l'autre oreille, elle, s'ajoutera a chaud
             except Exception as x:
                 log.info("flux impossible : %s %s", type(x).__name__, x)
                 if isinstance(x, hci.HCI_Error):
@@ -396,11 +402,18 @@ class Pont:
                 cfg = ltv_config(code, o, alloc); pdu += bytes([aid, 0x02, 0x02, 0x06, 0, 0, 0, 0, len(cfg)]) + cfg
             await e.cp(pdu)
             for aid, *_ in ops: await e.attendre(aid, 1)
-        # 2. groupe de flux
+        # 2. groupe de flux. Comme un telephone : prepare d'emblee pour les deux oreilles (lien n = voie), meme si une
+        # seule est la ; la seconde s'y ajoute ensuite sans couper la premiere.
         lat = max(10, min(e.pref(e.sink[0], "lat", 20) for e in ecs))
-        cis = [CigParameters.CisParameters(cis_id=n, max_sdu_c_to_p=e.sink[3], max_sdu_p_to_c=e.source[3] if e is micro else 0,
-                                           rtn_c_to_p=e.pref(e.sink[0], "rtn", 2), rtn_p_to_c=e.pref(e.source[0], "rtn", 2) if e is micro else 0)
-               for n, e in enumerate(ecs)]
+        self.chaud = len(ecs) <= 2 and len({e.voie for e in ecs}) == len(ecs) and all(e.voie in (0, 1) for e in ecs)
+        ids = {e: (e.voie if self.chaud else n) for n, e in enumerate(ecs)}
+        ref = ecs[0]
+        def params(n):
+            e = next((x for x in ecs if ids[x] == n), None); r = e or ref
+            return CigParameters.CisParameters(cis_id=n, max_sdu_c_to_p=r.sink[3], max_sdu_p_to_c=e.source[3] if e is micro and e else 0,
+                                               rtn_c_to_p=r.pref(r.sink[0], "rtn", 2), rtn_p_to_c=e.pref(e.source[0], "rtn", 2) if e is micro and e else 0)
+        cis = [params(n) for n in ((0, 1) if self.chaud else range(len(ecs)))]
+        self.lat = lat
         await self._fermer_liens()
         poignees = self.poignees = await self.dev.setup_cig(CigParameters(cig_id=CIG, cis_parameters=cis, sdu_interval_c_to_p=10000, sdu_interval_p_to_c=10000,
                                                           max_transport_latency_c_to_p=lat, max_transport_latency_p_to_c=lat))
@@ -410,7 +423,7 @@ class Pont:
             pdu = bytes([0x02, len(ops)])
             for aid, hz, code, o in ops:
                 pd = max(e.pref(aid, "pdmin", 40000), 40000); pd = min(pd, e.pref(aid, "pdmax", pd) or pd)
-                pdu += bytes([aid, CIG, n]) + (10000).to_bytes(3, "little") + bytes([0, 0x02]) + struct.pack("<H", o) + \
+                pdu += bytes([aid, CIG, ids[e]]) + (10000).to_bytes(3, "little") + bytes([0, 0x02]) + struct.pack("<H", o) + \
                        bytes([e.pref(aid, "rtn", 2)]) + struct.pack("<H", lat) + pd.to_bytes(3, "little")
             await e.cp(pdu)
             for aid, *_ in ops: await e.attendre(aid, 2)
@@ -422,7 +435,8 @@ class Pont:
             await e.cp(pdu)
             for aid, *_ in ops: await e.attendre(aid, 3)
         # 4. liens radio
-        self.liens = await self.dev.create_cis([(h, e.c) for h, e in zip(poignees, ecs)])
+        self.liens = await self.dev.create_cis([(poignees[ids[e]], e.c) for e in ecs])
+        self.liens_voie = {e: l for e, l in zip(ecs, self.liens)}
         for l in self.liens:
             log.info("lien %s : intervalle %.2f ms, bn %d, ft %d, nse %d, latence %d us, pdu %d, phy %s", l.handle, l.iso_interval,
                      l.bn_c_to_p, l.ft_c_to_p, l.nse, l.transport_latency_c_to_p, l.max_pdu_c_to_p, l.phy_c_to_p)
@@ -449,6 +463,7 @@ class Pont:
             if e is micro: await e.attendre(e.source[0], 4)
         self.son.clear(); self.mic.clear(); self.mic_pret = False
         self.en_flux = True
+        self.sorties, self.modifs = sorties, []
         self.pompe_tache = asyncio.create_task(self.pompe(sorties)); self.t_flux = time.perf_counter()
         self.n0 = self.stats["blocs_son"] + self.stats["manques_son"]
         log.info("flux demarre en %.2f s : %d ecouteur(s), micro %s, son %d kbit/s par oreille, contexte %s", time.perf_counter() - t0, len(ecs),
@@ -485,6 +500,10 @@ class Pont:
 
     async def _pomper(self, sorties, q, joue, t_bilan):
         while True:
+            while self.modifs:                                   # ajout / retrait a chaud, entre deux blocs
+                op, x = self.modifs.pop(0)
+                if op == "+": sorties.append(x)
+                else: sorties[:] = [t for t in sorties if t[1] is not x]
             n = len(self.son)
             if not joue and n >= CIBLE:
                 joue = True; plancher, compte, sens = 10 ** 9, 0, 0
@@ -521,7 +540,8 @@ class Pont:
             att = int((time.perf_counter() - t_att) * 1000); q["attente_max"] = max(q["attente_max"], att)
             if att > 25: q["attentes_longues"] += 1
             for (stream, _, _), sdu in zip(sorties, sdus):                      # ...puis gauche et droite ensemble
-                stream.iso_link.write(sdu); stream._thresholds.append(stream.data_packet_queue.queued)
+                try: stream.iso_link.write(sdu); stream._thresholds.append(stream.data_packet_queue.queued)
+                except Exception: pass                                           # oreille partie : retiree au bloc suivant
             if time.monotonic() - t_bilan > 30:
                 if q["trous"] or q["coupes"] or q["iter"] < 2900:       # rien a dire quand tout va bien (100 blocs/s)
                     dec = ""
@@ -529,6 +549,53 @@ class Pont:
                              q["trous"], q["coupes"], q["ajoute"], q["retire"], (q["niv_min"] if q["niv_max"] else 0) // (BLOC // 10),
                              q["niv_max"] // (BLOC // 10), q["ecart_max"], q["lot_max"], q["attente_max"], q["attentes_longues"], q["boucle_max"], q["recu"] / (BLOC * 100), q["iter"] / 100, time.monotonic() - t_bilan, dec)
                 t_arr = q["t_arr"]; q.clear(); q["niv_min"] = 10 ** 9; q["t_arr"] = t_arr; t_bilan = time.monotonic()
+
+    async def _a_chaud(self):
+        """Une oreille arrive ou part pendant le son : ajout ou retrait sans couper l'autre. Faux si impossible
+        (il faut alors tout redemarrer)."""
+        if not self.chaud: return False
+        partis = [e for e in self.flux_ecs if e not in self.ecs]
+        venus = [e for e in self.ecs if e not in self.flux_ecs and e.sink]
+        restants = [e for e in self.flux_ecs if e in self.ecs]
+        if not restants or any(e.source and e.etats.get(e.source[0]) == 4 for e in partis):
+            return False                                         # plus personne, ou l'oreille du micro est partie
+        if any(e.voie not in (0, 1) or any(x.voie == e.voie for x in restants) for e in venus):
+            return False
+        for e in partis:
+            self.flux_ecs.remove(e); self.modifs.append(("-", e))
+            for stream, x, _ in self.sorties:                    # la pompe attend peut-etre ce lien mort : on la debloque
+                if x is e:
+                    for _ in range(4): stream._semaphore.release()
+            mort = self.liens_voie.pop(e, None)
+            if mort in self.liens: self.liens.remove(mort)
+            log.info("%s retire a chaud", e.nom)
+        for e in venus:
+            t0 = time.perf_counter()
+            try: await self._ajouter(e)
+            except Exception as x:
+                log.info("%s : ajout a chaud impossible (%s %s), on redemarre", e.nom, type(x).__name__, x)
+                return False
+            log.info("%s ajoute a chaud en %.2f s : %d ecouteur(s)", e.nom, time.perf_counter() - t0, len(self.flux_ecs))
+        return True
+
+    async def _ajouter(self, e):
+        octets = self.flux_ecs[0].sink[3]
+        e.sink = e.sink[:3] + (max(min(octets, e.oct_max), e.oct_min),)
+        aid, hz, code, o = e.sink
+        cfg = ltv_config(code, o, e.alloc_son)
+        await e.cp(bytes([0x01, 1, aid, 0x02, 0x02, 0x06, 0, 0, 0, 0, len(cfg)]) + cfg); await e.attendre(aid, 1)
+        pd = max(e.pref(aid, "pdmin", 40000), 40000); pd = min(pd, e.pref(aid, "pdmax", pd) or pd)
+        await e.cp(bytes([0x02, 1, aid, CIG, e.voie]) + (10000).to_bytes(3, "little") + bytes([0, 0x02]) + struct.pack("<H", o) +
+                   bytes([e.pref(aid, "rtn", 2)]) + struct.pack("<H", self.lat) + pd.to_bytes(3, "little"))
+        await e.attendre(aid, 2)
+        contexte = REGLAGES[REGLAGE[0]][1]
+        meta = bytes([3, 0x02]) + struct.pack("<H", contexte) + bytes([2, 0x05, 1])
+        await e.cp(bytes([0x03, 1, aid, len(meta)]) + meta); await e.attendre(aid, 3)
+        (lien,) = await self.dev.create_cis([(self.poignees[e.voie], e.c)])
+        await lien.setup_data_path(direction=lien.Direction.HOST_TO_CONTROLLER)
+        await e.attendre(aid, 4)
+        self.liens.append(lien); self.liens_voie[e] = lien; self.flux_ecs.append(e)
+        self.modifs.append(("+", (IsoPacketStream(lien, AVANCE), e, lc3.Encoder(10000, e.sink[1], libpath=self.lc3dll))))
 
     async def arreter(self):
         if not self.en_flux and not self.liens: return

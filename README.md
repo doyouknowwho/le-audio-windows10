@@ -40,16 +40,18 @@ codec LC3) règle ça, mais Microsoft ne le propose que sur Windows 11.
   trame de 10 ms (LC3 48_6, 124 kbit/s par oreille), en contexte « média », puis « jeu » : en
   contexte « conversation », les écouteurs appliquent leur traitement d'appel et la musique devient
   terne. Repli automatique (conversation, puis 96 et 80 kbit/s) si le lien radio est refusé ou sature.
-- **Reconnexion rapide.** La recherche s'arrête dès que l'écouteur manquant est vu. Le flux audio
-  libère la radio pendant une connexion, et la souris cède sa tentative aux écouteurs. La mise en
+- **Reconnexion rapide.** La recherche s'arrête dès que l'écouteur manquant est vu, et la souris
+  cède sa tentative aux écouteurs. Le son part dès le premier écouteur : le groupe de flux est
+  préparé d'emblée pour les deux oreilles, comme sur un téléphone, et le second écouteur s'y ajoute
+  (ou s'en retire) sans couper l'autre. La mise en
   place se fait à 10 ms d'intervalle (environ 0,9 s), puis les écouteurs renégocient le leur.
-  Mesuré : environ 1 s entre « vu » et « connecté », et 6 à 7 s de la sortie de boîte au son dans les deux oreilles (chronométré à la main).
+  Mesuré : environ 1 s entre « vu » et « connecté », et 3 à 7 s entre l'apparition des écouteurs et le son dans les deux oreilles.
 - **`lea/classique.py` récupère les gestes de la tige.** Même en LE Audio, l'écouteur principal
   ouvre un lien Bluetooth classique et y envoie chaque pincement en commande AVRCP (lecture/pause,
   suivant, précédent). Notre pile sert ce lien (annuaire SDP, A2DP muet, AVRCP) et renvoie les gestes
   vers une télécommande USB virtuelle (`lea/commandes.py`). Seul un lien ouvert par les Buds
-  transmet les gestes ; elles le rouvrent d'elles-mêmes à la sortie de boîte s'il existait quand
-  elles ont été rangées.
+  transmet les gestes ; elles le rouvrent dès la sortie de boîte s'il existait quand elles ont été
+  rangées.
 - **Il est installé en tâche au démarrage** (compte SYSTEM, `installation/`). S'il plante trois fois
   en dix minutes, la puce est rendue au pilote Intel : on ne reste jamais sans Bluetooth.
 
@@ -138,9 +140,11 @@ Il rend la puce au pilote Intel.
 ## Limites
 
 - Testé seulement avec des Galaxy Buds3 Pro et une AX210.
-- Après un redémarrage du programme ou du PC, les gestes ne reviennent qu'à la deuxième sortie de
-  boîte : un lien de commande ouvert par le PC ne transmet pas les gestes (la puce refuse d'en céder
-  la direction aux Buds), il sert seulement à ce que les Buds le rouvrent elles-mêmes ensuite.
+- Après un redémarrage du programme ou du PC, les gestes n'arrivent qu'après un passage par la boîte,
+  20 à 35 s après la connexion ; ensuite, dès chaque sortie de boîte. Le PC n'ouvre pas ce lien
+  lui-même : ouvert par lui, il ne transmet pas les gestes (la puce refuse d'en céder la direction).
+- Parfois un écouteur rangé garde sa liaison 15 à 70 s (jusqu'à la réouverture de la boîte) : le son
+  reste alors sur les Buds au lieu de revenir aux haut-parleurs.
 - Le délai d'un geste (environ 1 s) vient des Buds, qui attendent un éventuel deuxième pincement.
 - Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs, logiciels
   propres aux souris (Logi Options+…) à travers le relais.
