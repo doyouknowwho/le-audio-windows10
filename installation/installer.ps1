@@ -18,6 +18,12 @@ function Copier($de, $vers, [string[]]$exclure = @()) {
 }
 
 # 1. arreter une version deja installee
+# arret propre d'abord : le programme deconnecte les Buds (sinon elles tardent a revenir), 8 s au plus
+$enCours = Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.ExecutablePath -like "$dest\*" }
+if ($enCours) {
+    Set-Content (Join-Path $env:ProgramData 'LE Audio maison\arreter') '1'
+    for ($i = 0; $i -lt 16 -and (Get-Process -Id $enCours.ProcessId -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+}
 if (Get-ScheduledTask $tache -ErrorAction SilentlyContinue) { Stop-ScheduledTask $tache -ErrorAction SilentlyContinue }
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.ExecutablePath -like "$dest\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep 2

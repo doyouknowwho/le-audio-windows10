@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>Centrer le son des Buds</title>
+<style>
+ body{font:17px system-ui,sans-serif;background:#111;color:#eee;max-width:640px;margin:40px auto;padding:0 20px}
+ h1{font-size:22px;font-weight:600}
+ p{color:#aaa;line-height:1.5}
+ button{font:inherit;padding:10px 18px;border-radius:10px;border:1px solid #444;background:#222;color:#eee;cursor:pointer}
+ button.actif{background:#2b6cb0;border-color:#2b6cb0}
+ .ligne{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}
+ input[type=range]{width:100%;margin:24px 0 6px}
+ .bornes{display:flex;justify-content:space-between;color:#888;font-size:14px}
+ #val{font-size:34px;font-weight:600;text-align:center;margin:10px 0}
+</style></head><body>
+<h1>Centrer le son des Buds</h1>
+<p>Lance un son, puis bouge le curseur jusqu'à l'entendre pile au milieu de ta tête. Les petites flèches du clavier
+avancent d'1 ms. Le réglage est appliqué tout de suite et gardé.</p>
+<div class="ligne">
+ <button data-son="clics">Clics</button>
+ <button data-son="bruit">Souffle</button>
+ <button data-son="aucun" class="actif">Silence</button>
+</div>
+<div id="val">0 ms</div>
+<input id="c" type="range" min="-60" max="60" step="0.5" value="0">
+<div class="bornes"><span>← gauche retardée</span><span>centre</span><span>droite retardée →</span></div>
+<div class="ligne"><button id="moins">− 0,5 ms</button><button id="zero">Remettre à 0</button><button id="plus">+ 0,5 ms</button></div>
+<script>
+const c=document.getElementById('c'), val=document.getElementById('val');
+function montrer(v){val.textContent=(v>0?'+':'')+String(v).replace('.',',')+' ms'+(v>0?' (droite retardée)':v<0?' (gauche retardée)':'');}
+let attente=null;
+function envoyer(){clearTimeout(attente);attente=setTimeout(()=>fetch('/valeur',{method:'POST',body:c.value}),120);}
+function poser(v){v=Math.max(-60,Math.min(60,v));c.value=v;montrer(+c.value);envoyer();}
+c.oninput=()=>{montrer(+c.value);envoyer();};
+document.getElementById('moins').onclick=()=>poser(+c.value-0.5);
+document.getElementById('plus').onclick=()=>poser(+c.value+0.5);
+document.getElementById('zero').onclick=()=>poser(0);
+fetch('/valeur').then(r=>r.text()).then(t=>{c.value=+t||0;montrer(+c.value);});
+// Son de test : le MEME signal dans les deux oreilles (mono), joue seulement a la demande.
+let ctx=null, source=null;
+function tampon(type){
+ const sr=ctx.sampleRate, n=sr*2, b=ctx.createBuffer(1,n,sr), d=b.getChannelData(0);
+ if(type==='clics'){ for(let k=0;k<4;k++){const o=Math.floor(k*n/4); for(let i=0;i<48;i++) d[o+i]=(i<24?0.9:-0.9)*Math.exp(-i/10);} }
+ else { let b0=0,b1=0,b2=0; for(let i=0;i<n;i++){const w=Math.random()*2-1; b0=0.99765*b0+w*0.099; b1=0.963*b1+w*0.2965; b2=0.57*b2+w*1.0526; d[i]=(b0+b1+b2+w*0.1848)*0.12;} }
+ return b;
+}
+function jouer(type){
+ if(source){source.stop();source=null;}
+ document.querySelectorAll('[data-son]').forEach(x=>x.classList.toggle('actif',x.dataset.son===type));
+ if(type==='aucun'){ if(ctx) ctx.suspend(); return; }
+ if(!ctx) ctx=new AudioContext(); ctx.resume();
+ source=ctx.createBufferSource(); source.buffer=tampon(type); source.loop=true; source.connect(ctx.destination); source.start();
+}
+document.querySelectorAll('[data-son]').forEach(x=>x.onclick=()=>jouer(x.dataset.son));
+document.addEventListener('visibilitychange',()=>{ if(document.hidden) jouer('aucun'); });
+</script></body></html>

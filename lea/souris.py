@@ -32,9 +32,27 @@ def caler_intervalles():
         lo, hi = request.interval_min, request.interval_max
         v = next((m for m in range(8, 3201, 8) if lo <= m <= hi), None)
         if v: request.interval_min = request.interval_max = v    # jamais hors de ce que l'appareil demande (les Buds raccrochent sinon)
+        t = request.timeout; request.timeout = _delai_court(request.interval_max, request.latency, t)
+        log.info("parametres demandes par %s : intervalle %.2f-%.2f ms, latence %d, delai de perte %d ms (garde %d ms)", connection.peer_address,
+                 lo * 1.25, hi * 1.25, request.latency, t * 10, request.timeout * 10)
         return vieux(self, connection, cid, request)
     nouveau.cale = True
     l2cap.ChannelManager.on_l2cap_connection_parameter_update_request = nouveau
+    from bumble import host as _h                              # meme demande, par la couche radio
+    vh = _h.Host.on_hci_le_remote_connection_parameter_request_event
+    def nouveau_h(self, event):
+        t = event.timeout; event.timeout = _delai_court(event.interval_max, event.max_latency, t)
+        log.info("parametres demandes (radio) : intervalle %.2f-%.2f ms, latence %d, delai de perte %d ms (garde %d ms)",
+                 event.interval_min * 1.25, event.interval_max * 1.25, event.max_latency, t * 10, event.timeout * 10)
+        return vh(self, event)
+    _h.Host.on_hci_le_remote_connection_parameter_request_event = nouveau_h
+
+
+def _delai_court(intervalle, latence, t):
+    """Delai de perte (unites de 10 ms) ramene a 4 s, comme un telephone : un ecouteur range qui ne repond plus libere
+    sa liaison en 4 s au lieu d'une vingtaine, et peut se re-annoncer aussitot. Jamais sous le minimum de la norme."""
+    mini = int((1 + latence) * intervalle * 1.25 * 2 / 10) + 10
+    return min(t, max(400, mini))
 
 
 def _valeur(cle, nom, defaut=None):

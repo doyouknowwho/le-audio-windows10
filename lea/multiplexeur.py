@@ -170,6 +170,9 @@ class Multiplexeur:
             pa = w[4 + (2 if struct.unpack_from("<H", w, 1)[0] == OP_LE_EXT_CREATE else 5):][:7]
             ev = bytes([0x0A, 0x02, 0, 0, 0]) + pa + bytes(12 + 7)
             return hote.livrer(bytes([EVT, 0x3E, len(ev)]) + ev)
+        if hote is self.windows and 0x2027 <= op <= 0x202E and op not in getattr(self, "vus_resolution", set()):
+            self.vus_resolution = getattr(self, "vus_resolution", set()) | {op}   # Windows touche a la resolution : a savoir
+            log.info("Windows : commande de resolution d'adresses %#06x", op)
         if hote is self.windows and op in (0x2011, 0x2012) and bytes(p[1:7]) in self.reserves:
             return hote.livrer(cc(op))                            # liste d'acceptation : la souris reste a nous
         if hote is self.windows and op in (OP_LE_CREATE, OP_LE_EXT_CREATE):
@@ -254,6 +257,10 @@ class Multiplexeur:
         if code == 0x3E:
             return self._evenement_le(pkt, p[0], p)
         off = EVT_ADRESSE.get(code)
+        if code in (0x03, 0x04) and off is not None:            # appels classiques : a qui, et avec quel resultat
+            a = bytes(p[off:off + 6]); qui = "Buds" if a in self.classiques else "autre appareil"
+            log.info("classique : %s %s (vers %s)", "demande de connexion de" if code == 0x04 else "connexion %s avec" %
+                     ("etablie" if p[0] == 0 else "ratee 0x%02X" % p[0]), qui, "notre pile" if a in self.classiques else "Windows")
         if off is not None and self.classiques and bytes(p[off:off + 6]) in self.classiques:
             if code == 0x03 and p[0] == 0: self.proprio[struct.unpack_from("<H", p, 1)[0] & 0x0FFF] = self.interne
             return self.interne.livrer(pkt)
@@ -292,6 +299,13 @@ class Multiplexeur:
             if statut == 0 and pr is self.windows and self.sur_connexion_windows: self.sur_connexion_windows()
             if pr is self.interne: self._reprendre_windows()
             if isinstance(pr, Hote): pr.livrer(pkt)
+            elif statut == 0:
+                # Liaison sans proprietaire (tentative annulee ou expiree au moment meme ou elle aboutissait) : personne
+                # ne la connait, l'appareil y reste accroche et refuse toute nouvelle connexion (vu le 20/12 : une Buds
+                # injoignable jusqu'au redemarrage). On la coupe aussitot, sans rien dire aux deux piles.
+                self.proprio[h] = "orpheline"
+                log.info("liaison LE orpheline (poignee %#x, attente %s) : coupee", h, pr)
+                asyncio.get_running_loop().create_task(self.commande(OP_DISCONNECT, struct.pack("<HB", h, 0x13)))
             return
         if sous == 0x19:                                          # flux CIS etabli : a nous
             h = struct.unpack_from("<H", p, 2)[0] & 0x0FFF
@@ -352,6 +366,32 @@ class Multiplexeur:
     def fin_creation_interne(self):
         """A appeler si notre connexion echoue (pas d'evenement de connexion)."""
         self._reprendre_windows()
+
+    async def regler_resolution(self, entrees):
+        """Comme un telephone : les Buds dans la liste de resolution de la puce. Elle reconnait alors seule leurs
+        adresses changeantes, et une connexion peut viser directement leur adresse fixe, sans recherche prealable
+        (les Buds lancent un appel cible de 1 s environ a la sortie de boite : il faut l'attraper tout de suite).
+        entrees : [(irk 16 octets, adresse 6 octets, type 0/1)]. Rend True si la resolution est active."""
+        await self.avant_creation_interne()                      # initiateur libre, commandes de Windows retenues
+        balayait = self.windows.balaye and not self.balayage_interne
+        try:
+            if balayait: await self.commande(OP_LE_SCAN_ENABLE, bytes(6))   # puce au repos : sinon reglage refuse
+            for _ in range(10):                                  # refuse tant qu'une recherche ou connexion est en cours
+                e = await self.commande(0x202D, b"\x00")
+                if not e[6]: break
+                await asyncio.sleep(0.3)
+            else: log.info("resolution : puce occupee (%#x)", e[6])
+            for irk, adr, typ in entrees:
+                await self.commande(0x2028, bytes([typ]) + adr)  # deja la (redemarrage du programme) : on remplace
+                e = await self.commande(0x2027, bytes([typ]) + adr + irk + bytes(16))
+                if e[6]: log.info("liste de resolution : ajout refuse (%#x)", e[6])
+            e = await self.commande(0x202D, b"\x01")
+            if e[6]: log.info("resolution d'adresses refusee par la puce (%#x)", e[6])
+            return not e[6]
+        finally:
+            w = self.windows
+            if balayait and w.balaye and not self.balayage_interne and w.marche_balayage: self.commande_interne_mux(w.marche_balayage)
+            self._reprendre_windows()
 
     # ------------------------------------------------------------------ balayage de presence (Buds)
     def _a_cacher(self, sous, p):

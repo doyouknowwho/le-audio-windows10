@@ -103,9 +103,13 @@ class Liaison:
         if c.transport != PhysicalTransport.BR_EDR: return
         self.stats["liens"] += 1
         log.info("lien classique ouvert (%s)", "par les Buds" if c.role == hci.Role.PERIPHERAL else "par nous")
+        if c.role == hci.Role.PERIPHERAL and getattr(self, "pont", None):     # sortie de boite : LE des deux oreilles tout de suite
+            try: self.pont.sortie_de_boite(str(c.peer_address))
+            except Exception as x: log.info("connexion directe impossible : %s", x)
 
         c.on("disconnection", lambda r: log.info("lien classique ferme (raison %s)", r))
-        # Pas de veille legere (sniff) : essayee le 20/12, la droite ratait alors ses connexions LE.
+        # Pas de veille legere (sniff) : essayee deux fois le 20/12. Seule, elle n'a pas fait gagner de temps, et
+        # depuis, la droite ne revenait plus apres un redemarrage du programme (jusqu'a une minute ou plus).
 
     async def _veille_legere(self, c):
         """Lien de commande en veille legere (sniff), comme sur un telephone : sinon il reste actif en permanence,
@@ -145,9 +149,27 @@ class Liaison:
         (son d'un seul cote a la sortie suivante). Ouvert par les Buds, il transmet les gestes ; elles le
         rouvrent des la sortie de boite s'il existait a la mise en boite, sinon d'elles-memes 20 a 35 s
         apres la connexion (premiere sortie apres un redemarrage)."""
-        if not ident.endswith("/P") or self.etat.get(ident) in ("oui", "non") or ident in self.en_cours: return
+        if not ident.endswith("/P") or self.etat.get(ident) == "non" or ident in self.en_cours: return
         a = self.reserver(ident)
+        if self.etat.get(ident) == "oui": asyncio.create_task(self._reamorcer(ident, a)); return
         asyncio.create_task(self._ouvrir(ident, a))
+
+    async def _reamorcer(self, ident, a):
+        """Les Buds rappellent d'elles-memes le DERNIER appareil classique qu'elles ont eu (vu le 21/12 : apres un
+        essai sur le telephone, plus aucun appel vers le PC, donc plus de gestes). Si rien n'est venu 12 s apres la
+        connexion LE, le PC ouvre le lien lui-meme : sans gestes cette fois, mais il redevient le dernier appareil,
+        et a la sortie de boite suivante les Buds l'appellent de nouveau elles-memes (gestes compris)."""
+        self.en_cours.add(ident)
+        try:
+            await asyncio.sleep(12)
+            if not self.en_le(ident) or self.dev.find_connection_by_bd_addr(a, transport=PhysicalTransport.BR_EDR): return
+            log.info("les Buds n'appellent pas le PC (dernier appareil classique : un autre ?) : lien ouvert par nous")
+            t0 = time.monotonic()                     # la droite peut ne pas ecouter (vu le 21/12) : on reessaie 3 min,
+            while time.monotonic() - t0 < 180:        # par exemple le temps de la mettre en mode appairage
+                if self.dev.find_connection_by_bd_addr(a, transport=PhysicalTransport.BR_EDR) or await self._essai(ident, a): return
+                await asyncio.sleep(4)
+        finally:
+            self.en_cours.discard(ident)
 
     async def _ouvrir(self, ident, a):
         self.en_cours.add(ident)

@@ -114,6 +114,50 @@ def sentinelle(boucle):
     threading.Thread(target=guetter, daemon=True).start()
 
 
+# Arret propre (mise a jour) : sans lui, le programme etait tue net, les Buds perdaient leurs liens sans
+# deconnexion, et la droite ne se re-annoncait plus pendant une minute ou plus.
+DEMANDE_ARRET = os.path.join(DONNEES, "arreter")
+ARRET = asyncio.Event()
+
+
+async def vigie(pont):
+    """Diagnostic de blocage, sans cout au repos : un pouls par seconde (une ligne de calcul) ; si la boucle se fige
+    plus de 15 s, un fil a part ecrit la pile de tous les fils ; si la recherche des Buds ne tourne plus depuis 60 s,
+    on ecrit ou chaque tache attend."""
+    import faulthandler, threading, io
+    pouls = [time.monotonic()]
+    def guetteur():
+        signale = False
+        while True:
+            time.sleep(5)
+            fige = time.monotonic() - pouls[0] > 15
+            if fige and not signale:
+                f = io.StringIO()
+                try:
+                    import sys, traceback
+                    for tid, cadre in sys._current_frames().items():
+                        f.write("fil %s :\n%s" % (tid, "".join(traceback.format_stack(cadre))))
+                except Exception as x: f.write(repr(x))
+                log.warning("boucle figee depuis %.0f s :\n%s", time.monotonic() - pouls[0], f.getvalue())
+            signale = fige
+    threading.Thread(target=guetteur, daemon=True, name="vigie").start()
+    dernier_signal = 0
+    while True:
+        await asyncio.sleep(1); pouls[0] = time.monotonic()
+        if os.path.exists(DEMANDE_ARRET):                       # mise a jour : arret propre demande par l'installeur
+            try: os.remove(DEMANDE_ARRET)
+            except OSError: pass
+            log.info("arret propre demande"); ARRET.set(); return
+        t = getattr(pont, "t_recherche", None)
+        if t and len(pont.ecs) < 2 and time.monotonic() - t > 60 and time.monotonic() - dernier_signal > 300:
+            dernier_signal = time.monotonic()
+            import io as _io
+            f = _io.StringIO()
+            for tache in asyncio.all_tasks():
+                f.write("- %s\n" % tache.get_name()); tache.print_stack(limit=6, file=f)
+            log.warning("recherche des Buds arretee depuis %.0f s ; taches :\n%s", time.monotonic() - t, f.getvalue())
+
+
 async def principal(duree=None):
     sentinelle(asyncio.get_running_loop())
     async with await open_transport("usb:8087:0032") as (source, sink):
@@ -152,11 +196,11 @@ async def principal(duree=None):
         log.info("pile LE Audio prete")
 
         srv = None
-        def presence(oui):
+        def presence(oui, rangees=False):
             if oui:
                 for b in (b"1-2", tele.busid):
                     if b not in srv.actifs: srv.brancher(b)
-            if not oui: asyncio.get_running_loop().call_later(3, lambda: pont.ecs or [srv.debrancher(b) for b in (b"1-2", tele.busid)])    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
+            if not oui: asyncio.get_running_loop().call_later(0.2 if rangees else 3, lambda: pont.ecs or [srv.debrancher(b) for b in (b"1-2", tele.busid)])    # comme le Bluetooth natif (3 s : une micro-coupure radio ne fait pas disparaitre le casque)
         pont = Pont(dev, mux, os.path.join(ICI, "lc3", "lc3.dll"), presence)
         pont.verrou_creation.prioritaire, pont.verrou_creation.attente = asyncio.Event(), 0   # les Buds passent avant la souris
         pont.sur_connexion = liaison.buds_connectee; liaison.pont = pont
@@ -192,18 +236,21 @@ async def principal(duree=None):
                 etat = (dict(mux.stats), dict(pont.stats), {r.nom: dict(r.stats) for r in relais})
                 if etat != avant: log.info("bilan : aiguilleur %s, pont %s, relais %s", *etat); avant = etat
         taches.append(asyncio.create_task(bilan()))
+        taches.append(asyncio.create_task(vigie(pont)))
         try:
             if duree: await asyncio.sleep(duree)
             else:                                                # jusqu'a l'arret, ou la perte de la puce (le lanceur relance alors)
                 fin = getattr(source, "terminated", None)
-                await (asyncio.shield(fin) if fin is not None else asyncio.Event().wait())
-                raise RuntimeError("puce Bluetooth perdue")
+                arret = asyncio.ensure_future(ARRET.wait())
+                attentes = {arret} | ({asyncio.ensure_future(asyncio.shield(fin))} if fin is not None else set())
+                await asyncio.wait(attentes, return_when=asyncio.FIRST_COMPLETED)
+                if not arret.done(): raise RuntimeError("puce Bluetooth perdue")
         finally:
             for t in taches: t.cancel()
             try: await asyncio.wait_for(pont.arreter(), 3)
             except Exception: pass
-            for e in list(pont.ecs):
-                try: await asyncio.wait_for(e.c.disconnect(), 2)
+            for c in list(dev.connections.values()):          # ecouteurs, lien de commande (classique) et souris
+                try: await asyncio.wait_for(c.disconnect(), 2)
                 except Exception: pass
             for b in list(srv.actifs): srv.debrancher(b)
             log.info("arret")

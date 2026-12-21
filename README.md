@@ -136,6 +136,20 @@ Il rend la puce au pilote Intel.
 - **Changement de pilote.** Les services audio et Bluetooth (Audiosrv, AudioEndpointBuilder,
   BTAGService, BthAvctpSvc) tiennent la puce. Il faut les mettre en pause pendant le changement de
   pilote, sinon Windows exige un redémarrage.
+- **Sortie de boîte rapide, comme un téléphone.** Relevé sur un téléphone Samsung : la Buds principale
+  appelle d'abord en classique, puis les deux écouteurs lancent un appel LE ciblé d'environ 1 s. Le
+  téléphone ne cherche pas : sa puce connaît les clés des Buds (liste de résolution) et se connecte à
+  leur adresse fixe. Le programme fait pareil : connexion directe aux deux oreilles dès l'appel classique
+  (1,4 à 1,8 s puis 2,8 à 5 s après), son lancé une fois les deux là (4 s d'attente au plus).
+- **Une oreille muette pendant que l'autre joue.** Tant que le son ne va qu'à un écouteur, l'autre ne
+  s'annonce plus (vu 20 à 46 s) ; il réapparaît ~2,8 s après l'arrêt du son. D'où l'attente des deux.
+- **Les Buds rappellent leur dernier appareil classique.** Après un essai sur un autre appareil, elles
+  ne rappellent plus le PC (donc plus de gestes). Si rien ne vient 12 s après la connexion LE, le PC ouvre
+  le lien lui-même : il redevient le dernier appareil, et les gestes reviennent à la sortie suivante.
+- **Écouteur rangé qui garde sa liaison.** Quand une oreille est rangée, l'autre est interrogée 0,8 s plus
+  tard ; si elle ne répond pas en 1,5 s, elle est rangée aussi et lâchée : le son revient au PC en 0,2 s.
+- **Erreur `TimeoutError` de Bumble.** Bumble lève son propre `bumble.core.TimeoutError`, qui n'hérite
+  pas de celui de Python : le tester par son nom.
 
 ## Limites
 
@@ -143,8 +157,10 @@ Il rend la puce au pilote Intel.
 - Après un redémarrage du programme ou du PC, les gestes n'arrivent qu'après un passage par la boîte,
   20 à 35 s après la connexion ; ensuite, dès chaque sortie de boîte. Le PC n'ouvre pas ce lien
   lui-même : ouvert par lui, il ne transmet pas les gestes (la puce refuse d'en céder la direction).
-- Parfois un écouteur rangé garde sa liaison 15 à 70 s (jusqu'à la réouverture de la boîte) : le son
-  reste alors sur les Buds au lieu de revenir aux haut-parleurs.
+- Un écouteur rangé peut encore garder sa liaison radio un moment (la puce refuse parfois de la couper) ;
+  le son, lui, revient au PC.
+- La gauche arrive 1 à 3 s après la droite (le téléphone : 0,4 s), les deux connexions se faisant l'une
+  après l'autre.
 - Le délai d'un geste (environ 1 s) vient des Buds, qui attendent un éventuel deuxième pincement.
 - Non testé : sortie de veille réelle, redémarrage du PC, plusieurs paires d'écouteurs, logiciels
   propres aux souris (Logi Options+…) à travers le relais.
