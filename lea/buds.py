@@ -966,6 +966,9 @@ class Pont:
         contexte = REGLAGES[REGLAGE[0]][1]
         meta = bytes([3, 0x02]) + struct.pack("<H", contexte) + bytes([2, 0x05, 1])
         await e.cp(bytes([0x03, 1, aid, len(meta)]) + meta); await e.attendre(aid, 3)
+        # Bumble oublie le CIS d'une voie deja etablie une fois (retire de _pending_cis) : apres une perte radio, la
+        # remise de l'oreille echouait en boucle (KeyError, vu le 21/12). On le lui rappelle.
+        self.dev._pending_cis.setdefault(self.poignees[e.voie], (e.voie, CIG))
         (lien,) = await self.dev.create_cis([(self.poignees[e.voie], e.c)])
         await lien.setup_data_path(direction=lien.Direction.HOST_TO_CONTROLLER)
         await e.attendre(aid, 4)
